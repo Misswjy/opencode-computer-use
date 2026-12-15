@@ -10,8 +10,8 @@
 
 | 工具 | 作用 |
 |---|---|
-| `desktop_screenshot` | 截取指定显示器，返回按逻辑点 1:1 缩放后的 JPEG |
-| `desktop_ax_tree` | 读取前台应用（或指定应用）的 macOS 无障碍控件树，返回控件文本与中心全局坐标 |
+| `desktop_screenshot` | 截取指定显示器，返回压缩后的 JPEG（最长边 ≤ 1280，质量自适应压到目标 ≤ 80KB） |
+| `desktop_ax_tree` | 读取前台应用（或指定应用）的 macOS 无障碍控件树，返回控件文本与中心全局坐标（默认最多 120 节点、约 30KB） |
 | `desktop_click` | 鼠标点击（左/右/中键，单击/双击/三击，支持 `modifiers` 修饰键） |
 | `desktop_drag` | 鼠标拖拽（选文本、拖滑块/滚动条、移动窗口、拖文件），支持 `modifiers` 修饰键 |
 | `desktop_type` | 输入任意 Unicode 文本，换行符发送回车 |
@@ -24,7 +24,8 @@
 - **紧急停止与残留清理**：OpenCode 停止工具调用时会把 AbortSignal 传给 helper 子进程；helper 收到 SIGTERM/SIGINT 会释放已按下的鼠标按键和修饰键，插件在异常结束/超时后还会 best-effort 执行 `release-all` 兜底
 - **动作串行化**：插件层互斥锁保证同一时刻只执行一个 `desktop_*` 动作；权限等待、helper 失败、超时、取消或异常退出时都会释放锁，排队中取消也会立即返回
 - **屏幕边缘呼吸光晕**：每次主动操作时，所有显示器四周出现从边缘向内衰减的微蓝色渐变光晕，带呼吸脉动，动作结束约 3 秒后淡出；独立透明浮层，不拦截鼠标、不抢焦点
-- **多显示器支持**：截图按逻辑点 1:1 输出，Retina 自动缩放；副屏使用 `display` + 截图内坐标即可
+- **截图压缩与坐标换算**：截图默认最长边 ≤ 1280、JPEG quality 0.45，超过 80KB 时自动降质量；返回值带 `scale` / `scaleX` / `scaleY`，使用截图坐标点击/拖拽/滚动时带上同一个 `display`，插件自动换算逻辑坐标
+- **多显示器支持**：副屏使用 `display` + 该显示器截图内坐标；主显示器使用截图坐标时也要传 `display`
 - **AX 树定位**：返回元素中心全局坐标，可直接传给 `click` / `drag`
 - **修饰键**：`cmd` / `ctrl` / `alt` / `shift` / `fn`，例如 `modifiers: ["ctrl"]` 左键点击模拟 macOS 右键菜单
 - **单二进制 helper**：全部桌面动作在同一个 Swift 二进制中，ad-hoc 签名
@@ -87,10 +88,15 @@ helper 提供检查和触发授权的命令：
 
 ## 坐标约定
 
-- 截图会从 Retina 物理像素缩放到显示器逻辑点，因此图像像素与 `click` / `scroll` 的 x/y 1:1 对应。
-- 多显示器：截图返回 `display.index`，在非主显示器上点击/滚动/拖拽时传入相同的 `display`，x/y 使用该截图内的坐标（拖拽时起终点都用该显示器内的相对坐标）。
-- AX 树返回的 `@(x,y)` 是元素中心点的**全局逻辑坐标**，直接传给 `desktop_click` / `desktop_drag`，不要传 `display`。
-- Electron / 浏览器类应用的 AX 树可能只暴露少量顶层节点，此类应用优先用截图定位。
+- 截图会先将 Retina 物理像素缩放到显示器逻辑尺寸的范围内，再按最长边 ≤ 1280 压缩，返回的 `width` / `height` 是压缩后的图像尺寸，`scaleX` / `scaleY` 是「逻辑坐标 ÷ 图像像素」。
+- 使用 `desktop_screenshot` 返回的图像坐标调用 `desktop_click` / `desktop_drag` / `desktop_scroll` 时，**必须传入该截图返回的 `display` 序号（主显示器也要传）**；插件会按该显示器最近一次截图的 `scale` 自动换算。如果该显示器还没有缓存过截图，会返回 `screenshot_scale_missing`，先调用 `desktop_screenshot` 即可。
+- 不传 `display` 时，`x/y` 一律视为**全局逻辑坐标**，不做缩放换算；例如 `desktop_ax_tree` 返回的 `@(x,y)` 直接传给 `desktop_click` / `desktop_drag`，不要传 `display`。
+- AX 树默认最多返回 120 个节点，单次输出限制在约 30KB 内；Electron / 浏览器类应用可能只暴露少量顶层节点，此类应用优先用截图定位。
+
+## 使用建议
+
+- 连续操作时尽量批量执行，只在关键节点截屏确认，避免同一会话堆积几十张截图；工作一段后新建会话。
+- 不要把本地 `/tmp/*.jpg` 等大图反复 `read` 进上下文；优先使用 `desktop_screenshot` 返回的压缩图。
 
 ## 手动测试 helper
 

@@ -234,10 +234,27 @@ func requireAccessibility() {
 
 // MARK: - Screenshot
 
+func resizeImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()
+}
+
 func captureScreenshot() -> Never {
     let displayIndex = Int(opt("--display") ?? "0") ?? 0
     let outPath = requireOpt("--out")
-    let quality = Double(opt("--quality") ?? "0.72") ?? 0.72
+    let initialQuality = max(0.15, min(0.95, Double(opt("--quality") ?? "0.45") ?? 0.45))
+    let maxDim = max(320, min(4096, Int(opt("--max-dim") ?? "1280") ?? 1280))
+    let maxBytes = max(10 * 1024, min(1024 * 1024, Int(opt("--max-bytes") ?? String(80 * 1024)) ?? 80 * 1024))
     let displays = activeDisplays()
     guard displayIndex >= 0 && displayIndex < displays.count else {
         fail("display index \(displayIndex) out of range", code: "bad_args")
@@ -275,38 +292,55 @@ func captureScreenshot() -> Never {
         fail("failed to read captured screenshot", code: "screenshot_failed")
     }
 
-    // Downscale the Retina capture to logical point size so image pixels map 1:1 to click coordinates.
-    let targetW = Int(disp.width.rounded())
-    let targetH = Int(disp.height.rounded())
-    var image: CGImage = full
-    if full.width != targetW || full.height != targetH {
-        if let thumbSrc = CGImageSourceCreateWithURL(URL(fileURLWithPath: tmpPath) as CFURL, nil) {
-            let opts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(targetW, targetH),
-            ]
-            if let thumb = CGImageSourceCreateThumbnailAtIndex(thumbSrc, 0, opts as CFDictionary) {
-                image = thumb
-            }
-        }
+    // Scale to logical point size first, then cap the longest side to keep image parts small.
+    let logicalW = Int(disp.width.rounded())
+    let logicalH = Int(disp.height.rounded())
+    let factor = min(1.0, Double(maxDim) / Double(max(logicalW, logicalH)))
+    let targetW = max(1, Int((Double(logicalW) * factor).rounded()))
+    let targetH = max(1, Int((Double(logicalH) * factor).rounded()))
+    let image: CGImage
+    if full.width == targetW && full.height == targetH {
+        image = full
+    } else if let resized = resizeImage(full, width: targetW, height: targetH) {
+        image = resized
+    } else {
+        fail("failed to resize screenshot", code: "screenshot_failed")
     }
     let finalW = image.width
     let finalH = image.height
+    let scaleX = disp.width / Double(finalW)
+    let scaleY = disp.height / Double(finalH)
 
+    // Write JPEG and lower quality if needed to keep a single screenshot within maxBytes.
     let outURL = URL(fileURLWithPath: outPath)
-    guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-        fail("failed to create output file at \(outPath)", code: "screenshot_failed")
-    }
-    CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-    guard CGImageDestinationFinalize(dest) else {
-        fail("failed to write JPEG to \(outPath)", code: "screenshot_failed")
+    var encoderQuality = initialQuality
+    var writtenBytes = 0
+    for attempt in 0..<5 {
+        try? FileManager.default.removeItem(at: outURL)
+        guard let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
+            fail("failed to create output file at \(outPath)", code: "screenshot_failed")
+        }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: encoderQuality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            fail("failed to write JPEG to \(outPath)", code: "screenshot_failed")
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: outPath)
+        writtenBytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        if writtenBytes <= maxBytes || encoderQuality <= 0.25 || attempt == 4 { break }
+        encoderQuality = max(0.25, encoderQuality - 0.1)
     }
 
     succeed([
         "path": outPath,
         "width": finalW,
         "height": finalH,
+        "logicalWidth": disp.width,
+        "logicalHeight": disp.height,
+        "scale": scaleX,
+        "scaleX": scaleX,
+        "scaleY": scaleY,
+        "quality": (encoderQuality * 100).rounded() / 100,
+        "bytes": writtenBytes,
         "display": disp.json,
         "displays": displays.map { $0.json },
     ])
@@ -604,7 +638,7 @@ struct AXNode {
 func axTree() -> Never {
     requireAccessibility()
     let maxDepth = max(0, min(30, Int(opt("--depth") ?? "8") ?? 8))
-    let maxNodes = max(1, min(2000, Int(opt("--max-nodes") ?? "300") ?? 300))
+    let maxNodes = max(1, min(300, Int(opt("--max-nodes") ?? "120") ?? 120))
     let includeAll = flag("--all")
     let wantJSON = flag("--json")
 
@@ -690,11 +724,29 @@ func axTree() -> Never {
     visit(root, depth: 0)
 
     let appName = app.localizedName ?? "pid \(pid)"
+    let maxTextBytes = 30 * 1024
+    var lines: [String] = []
+    var usedBytes = 0
+    var truncated = false
+    for node in nodes {
+        let line = node.line
+        let lineBytes = line.utf8.count + 1
+        // Leave room for the header and suffix.
+        if usedBytes + lineBytes > maxTextBytes - 1024 {
+            truncated = true
+            break
+        }
+        lines.append(line)
+        usedBytes += lineBytes
+    }
     let header = "app: \(appName) (pid \(pid))" + (windowTitle.map { " window: \"\($0)\"" } ?? "") +
-        " | nodes: \(nodes.count) | @(x,y) 是元素中心点的全局逻辑坐标，可直接传给 desktop_click"
+        " | nodes: \(lines.count)" + (truncated ? " (truncated from \(nodes.count), 30KB cap)" : "") +
+        " | @(x,y) 是元素中心点的全局逻辑坐标，可直接传给 desktop_click（不要传 display）"
+    let text = header + "\n" + lines.joined(separator: "\n")
 
     if wantJSON {
-        let jsonNodes: [[String: Any]] = nodes.map { n in
+        let shown = Array(nodes.prefix(lines.count))
+        let jsonNodes: [[String: Any]] = shown.map { n in
             [
                 "depth": n.depth, "role": n.role, "subrole": n.subrole as Any,
                 "title": n.title as Any, "description": n.description as Any,
@@ -705,11 +757,10 @@ func axTree() -> Never {
                 "enabled": n.enabled, "focused": n.focused,
             ]
         }
-        succeed(["app": appName, "pid": pid, "window": windowTitle ?? "", "nodeCount": nodes.count, "nodes": jsonNodes, "text": header + "\n" + nodes.map { $0.line }.joined(separator: "\n")])
+        succeed(["app": appName, "pid": pid, "window": windowTitle ?? "", "nodeCount": lines.count, "truncated": truncated, "nodes": jsonNodes, "text": text])
     }
 
-    let text = header + "\n" + nodes.map { $0.line }.joined(separator: "\n")
-    succeed(["app": appName, "pid": pid, "window": windowTitle ?? "", "nodeCount": nodes.count, "text": text])
+    succeed(["app": appName, "pid": pid, "window": windowTitle ?? "", "nodeCount": lines.count, "truncated": truncated, "text": text])
 }
 
 // MARK: - Keyboard

@@ -25,8 +25,13 @@ type ToolCallContext = {
 }
 
 type TargetApp = { name: string; bundleId: string; pid: number }
+type AxisScale = { x: number; y: number }
 
 const ACTIVE_ACTIONS = new Set(["click", "drag", "type", "key", "scroll"])
+
+function scaleCoord(value: number, scale: number): number {
+  return Math.round(value * scale * 100) / 100
+}
 
 // Sensitive applications are denied before any permission prompt. Bundle IDs are compared case-insensitively.
 const SENSITIVE_BUNDLES = new Set(
@@ -211,6 +216,19 @@ export default Plugin.define({
   id: "computer-use",
   async setup(ctx) {
     const withDesktopLock = createDesktopMutex()
+    const screenshotScales = new Map<number, AxisScale>()
+    const getDisplayScale = (display: number | undefined): AxisScale => {
+      if (display === undefined) return { x: 1, y: 1 }
+      const scale = screenshotScales.get(display)
+      if (!scale) {
+        fail({
+          ok: false,
+          code: "screenshot_scale_missing",
+          error: `No screenshot scale cached for display ${display}. Call desktop_screenshot with this display first, or omit display and use global logical coordinates.`,
+        })
+      }
+      return scale
+    }
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "desktop",
@@ -220,8 +238,10 @@ export default Plugin.define({
       editor.add({
         name: "screenshot",
         description:
-          "截取指定显示器的屏幕并返回 JPEG 图像。图像像素与显示器逻辑坐标 1:1（Retina 已缩放），图像坐标可直接作为 desktop_click 的 x/y。" +
-          "返回值包含 display.index：若目标不在主显示器上，点击时请带上同一个 display 序号。每次操作后重新截屏确认结果。",
+          "截取指定显示器的屏幕并返回压缩后的 JPEG 图像（最长边≤1280，质量自适应压到目标≤80KB）。" +
+          "返回值 meta 包含 display.index、width/height 与 scale/scaleX/scaleY：" +
+          "把图像上的坐标传给 desktop_click / desktop_drag / desktop_scroll 时必须带上同一个 display 序号（主显示器也要传），插件会按最近一次该显示器截图的缩放比例换算成逻辑坐标。" +
+          "不传 display 时则视为全局逻辑坐标（例如 desktop_ax_tree 返回的坐标）。每次操作后重新截屏确认结果。",
         input: {
           type: "object",
           properties: {
@@ -235,17 +255,40 @@ export default Plugin.define({
             const { display } = input as { display?: number }
             const target = await prepareApp(ctx, toolCtx, "desktop_screenshot")
             await mkdir(SHOT_DIR, { recursive: true })
-            const args = ["screenshot", "--out", SHOT_PATH, "--quality", "0.72", "--expect-bundle", target.bundleId]
+            const args = [
+              "screenshot",
+              "--out", SHOT_PATH,
+              "--quality", "0.45",
+              "--max-dim", "1280",
+              "--expect-bundle", target.bundleId,
+            ]
             if (display !== undefined) args.push("--display", String(display))
             const result = await runHelper(args, toolCtx.signal)
             if (!result.ok) fail(result)
             const bytes = await readFile(SHOT_PATH)
+            const scaleX =
+              typeof result.scaleX === "number"
+                ? result.scaleX
+                : typeof result.scale === "number"
+                  ? result.scale
+                  : 1
+            const scaleY = typeof result.scaleY === "number" ? result.scaleY : scaleX
+            const displayMeta = result.display as { index?: number } | undefined
+            const displayIndex = typeof displayMeta?.index === "number" ? displayMeta.index : (display ?? 0)
+            screenshotScales.set(displayIndex, { x: scaleX, y: scaleY })
             const meta = {
               width: result.width,
               height: result.height,
+              logicalWidth: result.logicalWidth,
+              logicalHeight: result.logicalHeight,
+              scale: result.scale,
+              scaleX,
+              scaleY,
+              quality: result.quality,
+              bytes: result.bytes,
               display: result.display,
               displays: result.displays,
-              note: "图像像素与点击坐标 1:1；操作后请再次截屏确认。",
+              note: "压缩截图：图像坐标与逻辑坐标按 scale 换算；用该图像坐标点击/拖拽/滚动时请传同一个 display 序号。操作后请再次截屏确认。",
             }
             return {
               content: [
@@ -265,7 +308,8 @@ export default Plugin.define({
         name: "ax_tree",
         description:
           "读取桌面应用（默认当前前台应用）的 macOS 无障碍控件树，返回角色、标题/描述/值/占位符以及每个控件中心点的全局逻辑坐标。" +
-          "坐标可直接传给 desktop_click 或 desktop_drag（不传 display 参数）。" +
+          "默认最多返回 120 个节点，单次输出限制在约 30KB 内。" +
+          "坐标可直接传给 desktop_click 或 desktop_drag（不要传 display 参数）。" +
           "适合稳定定位按钮、输入框、菜单项；对 Electron/浏览器类应用可能只能拿到较少节点，此时改用 desktop_screenshot。" +
           "返回的节点是快照，操作后请重新获取。",
         input: {
@@ -273,7 +317,7 @@ export default Plugin.define({
           properties: {
             app: { type: "string", description: "可选：应用名称、Bundle ID 或 PID，默认当前前台应用。" },
             depth: { type: "integer", minimum: 0, maximum: 30, description: "遍历最大深度，默认 8。" },
-            maxNodes: { type: "integer", minimum: 1, maximum: 1000, description: "返回节点上限，默认 300。" },
+            maxNodes: { type: "integer", minimum: 1, maximum: 300, description: "返回节点上限，默认 120。" },
             all: { type: "boolean", description: "是否包含布局等非交互节点，默认 false。" },
           },
           additionalProperties: false,
@@ -302,7 +346,7 @@ export default Plugin.define({
         name: "drag",
         description:
           "按住鼠标从起点 (fromX, fromY) 拖到终点 (toX, toY)，用于选择文本、拖动滑块/滚动条、移动窗口或拖拽文件；可同时按住修饰键（modifiers，如 Ctrl 拖拽）。" +
-          "坐标与 desktop_screenshot 图像像素 1:1；传 display 时起终点坐标相对于该显示器截图，不传则为全局逻辑坐标（也可用 desktop_ax_tree 的坐标）。",
+          "坐标：传 display 时起终点使用该显示器最近一次 desktop_screenshot 的图像像素坐标，插件按截图 scale 自动换算为逻辑坐标；不传 display 时为全局逻辑坐标（可用 desktop_ax_tree 的坐标，不要传 display）。",
         input: {
           type: "object",
           properties: {
@@ -310,7 +354,7 @@ export default Plugin.define({
             fromY: { type: "number", description: "起点 Y 坐标。" },
             toX: { type: "number", description: "终点 X 坐标。" },
             toY: { type: "number", description: "终点 Y 坐标。" },
-            display: { type: "integer", minimum: 0, description: "可选：起终点坐标相对于该显示器序号。" },
+            display: { type: "integer", minimum: 0, description: "可选：起终点坐标来自该显示器最近一次 desktop_screenshot 时传入。" },
             durationMs: { type: "integer", minimum: 50, maximum: 10000, description: "拖动持续时间（毫秒），默认 500。" },
             button: { type: "string", enum: ["left", "right", "middle"], description: "鼠标按键，默认 left。" },
             modifiers: {
@@ -336,12 +380,13 @@ export default Plugin.define({
               modifiers?: string[]
             }
             const target = await prepareApp(ctx, toolCtx, "desktop_drag")
+            const scale = getDisplayScale(display)
             const args = [
               "drag",
-              "--from-x", String(fromX),
-              "--from-y", String(fromY),
-              "--to-x", String(toX),
-              "--to-y", String(toY),
+              "--from-x", String(scaleCoord(fromX, scale.x)),
+              "--from-y", String(scaleCoord(fromY, scale.y)),
+              "--to-x", String(scaleCoord(toX, scale.x)),
+              "--to-y", String(scaleCoord(toY, scale.y)),
               "--expect-bundle", target.bundleId,
             ]
             if (display !== undefined) args.push("--display", String(display))
@@ -366,15 +411,15 @@ export default Plugin.define({
       editor.add({
         name: "click",
         description:
-          "在桌面坐标 (x, y) 点击鼠标。坐标与 desktop_screenshot 的图像像素 1:1；若截图来自非主显示器，请传入该截图对应的 display 序号，x/y 用该截图内的坐标。" +
-          "不传 display 时 x/y 是全局逻辑坐标（主显示器左上角为 0,0，desktop_ax_tree 返回的也是全局坐标）。" +
+          "在桌面坐标 (x, y) 点击鼠标。若坐标来自 desktop_screenshot 的图像像素，必须传入该截图返回的 display 序号（主显示器也要传），x/y 用图像内坐标，插件按该显示器最近一次截图的 scale 自动换算成逻辑坐标。" +
+          "不传 display 时 x/y 视为全局逻辑坐标（主显示器左上角为 0,0，desktop_ax_tree 返回的也是全局坐标，此时不要传 display）。" +
           "可传 modifiers 按住修饰键，例如 [\"ctrl\"] 左键点击模拟 macOS 右键菜单，[\"cmd\"] 点击链接/选择多项。",
         input: {
           type: "object",
           properties: {
-            x: { type: "number", description: "X 坐标（逻辑点 / 截图图像像素）。" },
-            y: { type: "number", description: "Y 坐标（逻辑点 / 截图图像像素）。" },
-            display: { type: "integer", minimum: 0, description: "可选：坐标相对于该显示器序号（来自 desktop_screenshot 返回的 display.index）。" },
+            x: { type: "number", description: "X 坐标（传 display 时为截图图像像素，否则为全局逻辑坐标）。" },
+            y: { type: "number", description: "Y 坐标（传 display 时为截图图像像素，否则为全局逻辑坐标）。" },
+            display: { type: "integer", minimum: 0, description: "可选：坐标来自该显示器最近一次 desktop_screenshot 时传入（来自 display.index）。" },
             button: { type: "string", enum: ["left", "right", "middle"], description: "鼠标按键，默认 left。" },
             count: { type: "integer", minimum: 1, maximum: 3, description: "点击次数，默认 1；2 为双击。" },
             modifiers: {
@@ -398,7 +443,13 @@ export default Plugin.define({
               modifiers?: string[]
             }
             const target = await prepareApp(ctx, toolCtx, "desktop_click")
-            const args = ["click", "--x", String(x), "--y", String(y), "--expect-bundle", target.bundleId]
+            const scale = getDisplayScale(display)
+            const args = [
+              "click",
+              "--x", String(scaleCoord(x, scale.x)),
+              "--y", String(scaleCoord(y, scale.y)),
+              "--expect-bundle", target.bundleId,
+            ]
             if (display !== undefined) args.push("--display", String(display))
             if (button) args.push("--button", button)
             if (count) args.push("--count", String(count))
@@ -468,15 +519,15 @@ export default Plugin.define({
       editor.add({
         name: "scroll",
         description:
-          "在桌面滚动鼠标滚轮。dy 为正向下滚动（查看下方内容），为负向上滚动；dx 为正向右滚动。可传 x/y 先把光标移到目标位置再滚动。",
+          "在桌面滚动鼠标滚轮。dy 为正向下滚动（查看下方内容），为负向上滚动；dx 为正向右滚动。可传 x/y 先把光标移到目标位置再滚动；若 x/y 来自 desktop_screenshot，请传 display，插件按该显示器最近一次截图的 scale 自动换算为逻辑坐标。",
         input: {
           type: "object",
           properties: {
             dy: { type: "integer", description: "垂直滚动像素量；正数向下，负数向上。常见 300-800。" },
             dx: { type: "integer", description: "水平滚动像素量；正数向右。" },
-            x: { type: "number", description: "可选：滚动前把光标移动到的 X 坐标。" },
-            y: { type: "number", description: "可选：滚动前把光标移动到的 Y 坐标。" },
-            display: { type: "integer", minimum: 0, description: "可选：x/y 相对于该显示器序号。" },
+            x: { type: "number", description: "可选：滚动前把光标移动到的 X 坐标（传 display 时为截图图像像素）。" },
+            y: { type: "number", description: "可选：滚动前把光标移动到的 Y 坐标（传 display 时为截图图像像素）。" },
+            display: { type: "integer", minimum: 0, description: "可选：x/y 来自该显示器最近一次 desktop_screenshot 时传入。" },
           },
           additionalProperties: false,
         },
@@ -492,7 +543,10 @@ export default Plugin.define({
             }
             const target = await prepareApp(ctx, toolCtx, "desktop_scroll")
             const args = ["scroll", "--dy", String(dy ?? 0), "--dx", String(dx ?? 0), "--expect-bundle", target.bundleId]
-            if (x !== undefined && y !== undefined) args.push("--x", String(x), "--y", String(y))
+            if (x !== undefined && y !== undefined) {
+              const scale = getDisplayScale(display)
+              args.push("--x", String(scaleCoord(x, scale.x)), "--y", String(scaleCoord(y, scale.y)))
+            }
             if (display !== undefined) args.push("--display", String(display))
             const result = await runHelper(args, toolCtx.signal)
             if (!result.ok) fail(result)
