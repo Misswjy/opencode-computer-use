@@ -1,214 +1,261 @@
-# OpenCode Computer Use 重写方案：后台优先的 macOS 桌面操作
+# OpenCode Computer Use 重写方案：后台优先的 macOS 与 Windows 桌面操作
 
-**状态：待实施。** 本文是下一版插件的实现与验收依据。现有版本仍使用 Swift helper 执行桌面操作。文中新增的工具、参数、权限名和配置均为设计约定，尚不可用。
+**状态：P0 + P1 已进入验收，破坏性重写。** 当前只注册 `desktop_windows` 和 `desktop_window_state`。macOS 和 Windows 使用同一套工具，Cua Driver 是唯一的桌面操作引擎。重写时直接移除旧版实现和接口，不提供兼容层、版本切换或备用引擎。
 
 ## 1. 用户体验与核心决策
 
-用户在编辑器里打字时，可以让 AI 在计算器中计算 `123 + 456`。AI 在后台启动计算器，只观察获准的窗口，按下按键，再读回 `579`。用户不必让出鼠标，也不需要把计算器切到前台。如果目标应用不支持某个后台动作，AI 说明卡在哪一步，用户决定是否交出前台。
+用户在编辑器里打字时，可以让 AI 在已打开的计算器中计算 `123 + 456`。AI 只观察获准的窗口，在后台按下按键，再读回 `579`。如果目标应用不支持某个后台动作，AI 说明卡在哪一步，用户决定是否交出前台。即使同意前台操作，目标仍是刚才选定的窗口。
 
 | 决策 | 采用的做法 | 原因 |
 |---|---|---|
-| 执行引擎 | 插件内使用 `@trycua/cua-driver` 的进程内 SDK | 已在独立 Bun 中验证，能在现有 `desktop` 工具入口执行授权、取消和蓝光控制 |
-| 操作目标 | 明确的应用和窗口，默认严格后台 | 用户切换前台时，AI 的操作目标不应跟着变化 |
-| 观察方式 | 首选单窗口 AX 树，按需附带窗口截图 | 直接按控件操作可减少截图；自绘区域仍可通过图像定位 |
-| 前台操作 | 独立授权，明确选择，沿用 Swift 全局输入能力 | 覆盖多显示器和原有操作；后台失败不能触发全局鼠标或键盘 |
-| 视觉反馈 | Swift 负责绘制，插件按会话控制亮灭 | 后台工作、前台接管和等待用户应当可以区分 |
-| 迁移 | 先提供可选的窗口模式，完成真实宿主验收后再切默认 | 先验证原生依赖和中断行为，给现有脚本保留迁移时间 |
+| 执行引擎 | 插件内使用 `@trycua/cua-driver` 的进程内 SDK，前后台共用一个实例 | 复用窗口、快照和动作契约，在 `desktop` 入口统一授权和取消 |
+| 投递方式 | 默认显式传 `background`；`foreground` 需要独立授权和新调用 | 后台失败不会触发鼠标移动、键盘接管或自动重放 |
+| 观察与定位 | macOS 用 AX，Windows 用 UI Automation（UIA）；前后台共用控件令牌或窗口截图像素 | 切换投递方式不改变操作目标和坐标系 |
+| 整屏观察 | 单独授权，只取主屏，不能用于输入 | 两个平台的 `get_desktop_state` 都没有指定副屏的参数 |
+| 视觉反馈 | 插件按会话控制，macOS 和 Windows 分别绘制蓝光 | 用户能区分后台工作、前台接管和等待授权 |
 
-第一版面向本机 macOS、Apple Silicon 和 OpenCode V2。使用本机已登录的桌面，不引入虚拟机、浏览器扩展、独立 MCP 服务或自研 Electron 调试通道。
+首批验收环境是 **macOS Apple Silicon 和 Windows 11 x64**，使用本机已登录用户的交互桌面和 OpenCode V2。Windows 要在该桌面会话中原生运行 OpenCode 服务。上游也发布了 Windows ARM64 原生包，待真机验收后再列为支持平台。无需虚拟机、浏览器扩展、独立 MCP 服务或自研 Electron 调试通道。
 
 ## 2. 依据与已知边界
 
-- [Swift 后台实验](./background-computer-use.md)：公开 AX API 能完成计算器操作。原生坐标实验能点击和滚动，但 Electron 拖拽的移动事件为 `buttons=0`。
-- [Cua Driver 源码及对照实验](./cua-driver-macos.md)：在同一画布上通过 Electron 主进程和 CDP 收到 6 次 `buttons=1` 的移动。该路径要求应用允许 Node Inspector，涉及在目标主进程执行脚本。Electron 普通列表滚动成功，Canvas 滚轮被拒绝。
+- **macOS 实测。** [Swift 后台实验](./background-computer-use.md)能完成计算器操作，但 Electron 拖拽的移动事件为 `buttons=0`。[Driver 对照实验](./cua-driver-macos.md)在同一画布上通过 Electron 主进程和 CDP 收到 6 次 `buttons=1` 的移动。该路径要求应用允许 Node Inspector，涉及在目标主进程执行脚本。普通列表滚动成功，Canvas 滚轮被拒绝。
+- **Windows x64 实测（2026-12-15）。** 在独立临时目录加载 `@trycua/cua-driver@0.76.2` 和同版本的 [`@trycua/cua-driver-win32-x64-msvc`](https://registry.npmjs.org/@trycua%2Fcua-driver-win32-x64-msvc/0.76.2)。Bun 1.3.11 和 Node 22.23.5 均报告 `Embedded`，具名会话从 `active:true` 变为 `false`，`listHostSessionsJson()` 显示剩余会话为 0，随后 `shutdown()` 和 `uniffiDestroy()` 正常完成。Bun 的 `listToolsJson()` 确认 `click`、`drag`、`type_text`、`press_key`、`hotkey`、`scroll` 均声明两种 `delivery_mode`。本次只验证加载、接口和生命周期，未读取实际窗口或投递输入。
+- **P0 + P1 Windows 11 x64 服务实测（2026-12-15）。** 用本机 OpenCode 2.5.1 独立服务、本地模拟的模型响应和 WinForms 双窗口验证 Code Mode。按 PID 列出两窗，选取 B 窗后读到 `Action-B` 和 1280 × 229 的窗口图；重载后可再次读取。拒绝授权时未调用 Driver 读取窗口。读取中断时 SDK 收到取消信号，结束会话后 `listHostSessionsJson()` 的 `count` 为 0；卸载时先 `shutdown()` 再释放绑定。
+- **P1 身份核对。** 在独立 Bun 进程中运行插件，两个不同路径下的同名 Windows 测试程序返回两个 `appId` 候选，未询问授权或返回标题。分别按 `appId` 列出了各自的两个窗口，交换 HWND 后均返回 `target_changed`。macOS 服务、Windows 打包应用、混合 DPI 和副屏仍待真机验收。
+- **上游契约。** [投递规则](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/cua-driver-core/src/delivery.rs#L16-L76)区分省略模式、严格后台和显式前台。[macOS](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/tools/get_desktop_state.rs#L42-L55) 与 [Windows](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/get_desktop_state.rs#L41-L53) 的整屏截图都限主屏。这不限制按窗口选择副屏上的应用。
+- **上游测试。** [平台动作记录](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/docs/action-support.md)中的 Windows 用例包含预期拒绝。WPF、WinUI 3 的部分控件可后台操作；Electron 后台输入、滚动和被遮挡的拖拽可能被拒绝。不能把 macOS 的 Electron 结果外推到 Windows。
 - [蓝光实验](./activity-glow.md)：OpenCode 2.5.1 的工具 Hook 能识别 Code Mode 内部调用。进度说明的首帧已验证，最终回复首帧和不同传输方式仍需验证。
 
-**发布前必须补齐的证据：** 独立 Bun 加载成功不代表 OpenCode 服务能加载；系统前台 PID 不变不代表用户连续打字不会丢键；Driver 报告已投递不代表业务操作已完成。这三项分别决定能否接入、能否默认后台、能否向用户报告成功。
+**两端都要在真实 OpenCode 服务中验收。** 独立运行时能加载 SDK、系统前台 PID 不变、Driver 报告已投递，分别不足以证明插件能加载、用户打字不丢键、业务操作已完成。前台投递和执行中取消也需分别实测。
 
 ## 3. 架构与职责
 
 ```text
-OpenCode / Code Mode
-        │ desktop_* 工具
-        ▼
-插件：解析目标 → 应用授权 → 动作排队 → 复核目标 → 投递 → 读取证据
-        │                                      │
-        │ 会话事件、工具 Hook                    ├─ 窗口后台 → Cua Driver SDK
-        ▼                                      └─ 显式前台 → Swift helper
-活动状态 → Swift 光晕浮层
+OpenCode / Code Mode → desktop_* 工具
+└─ 插件：解析目标 → 授权 → 排队 → 复核目标 → 投递 → 读取证据
+   ├─ Cua Driver SDK
+   │  ├─ 应用与窗口、AX / UIA、窗口及主屏截图
+   │  └─ 指定窗口输入：background / foreground
+   └─ 平台 helper（macOS / Windows）
+      ├─ 进程身份、系统权限与前台窗口核对
+      └─ 光晕浮层 ← 插件根据会话事件和工具 Hook 控制
 ```
 
 ### 文件安排
 
 | 文件 | 职责 |
 |---|---|
-| `index.ts` | 保留 `Plugin.define`、`desktop` 命名空间和 Code Mode 注册；管理加载、卸载、会话事件及现有动作队列 |
-| `src/desktop.ts` | 工具参数和结果、授权、目标复核、后台与前台分流。工具名和动作一一映射 |
-| `src/driver.ts` | SDK 加载、会话管理、窗口快照、坐标换算及返回值映射。集中处理固定版本的 SDK 差异 |
-| `src/helper.ts` | 从 `index.ts` 迁入现有 Swift 进程调用、取消和前台输入清理逻辑 |
-| `src/activity.ts` | 维护每个会话的桌面阶段、执行中调用和蓝光模式，驱动 Swift 浮层 |
-| `helper/main.swift` | 保留应用识别、系统权限检查、前台输入、显示器截图和浮层；补齐后台启动前的应用身份解析、当前窗口核对及显式淡出 |
-| `package.json`、`bun.lock`、`build.sh`、`README.md` | 固定依赖与安装步骤、保持 helper 签名身份、说明权限归属、模式和迁移方式 |
+| `index.ts` | 通过 `Plugin.define` 注册 `desktop` 命名空间和 Code Mode 工具；管理加载、卸载、会话事件及动作队列 |
+| `src/desktop.ts` | 工具契约、应用与前台授权、目标复核、动作排队和结果判断 |
+| `src/driver.ts` | SDK 加载、会话、观察、快照、前后台输入、坐标换算及返回值映射。集中处理固定版本的 SDK 差异 |
+| `src/helper.ts` | 按平台调用本地身份核对、权限检查和浮层命令 |
+| `src/activity.ts` | 维护每个会话的桌面阶段、执行中调用和蓝光模式，驱动当前平台的浮层 |
+| `helper/main.swift` | macOS 应用身份识别、系统权限检查、前台窗口核对和光晕浮层 |
+| `helper/windows/`（新增） | 用 Win32 核对进程身份、窗口归属及当前前台 HWND，绘制不抢焦点的提示浮层 |
+| `package.json`、`bun.lock`、`build.sh`、`build.ps1`（新增）、`README.md` | 锁定 SDK 和原生包，分别说明两端构建、权限和使用步骤 |
 
-保留 `bin/cua-helper` 名称和现有签名标识。它由本仓库编译，和上游 `cua-driver` 是两个不同的程序。按阶段提取上述文件，不另建通用驱动框架。
+平台 helper 只负责身份、权限和提示。窗口枚举、控件树、截图和输入统一交给 Driver。macOS 构建 `bin/cua-helper`，Windows 独立构建 `bin/cua-helper.exe`，无需 Swift 或 `codesign`。两者均与上游 `cua-driver` 不同。
 
 ### SDK 生命周期
 
-以实验通过的 `@trycua/cua-driver@0.76.2` 为初始基线，锁定匹配的原生包。只在窗口模式加载 SDK，显式设置 `CuaDriver.create({ embedded: true, claudeCodeCompatibility: false })`，避免因本机是否安装 `CuaDriver.app` 而改变路由和权限归属。
+以 [`@trycua/cua-driver@0.76.2`](https://registry.npmjs.org/@trycua%2Fcua-driver/0.76.2) 为初始基线，锁定同版本的 `darwin-arm64`、`win32-x64-msvc` 原生包，安装时按宿主架构选择。两端都在插件初始化时加载 SDK，显式设置 `CuaDriver.create({ embedded: true, claudeCodeCompatibility: false })`，避免本机是否安装 `CuaDriver.app` 改变路由和权限归属。
 
-- 每个插件实例持有一个 Driver。每个 OpenCode `sessionID` 映射到独立、短且不含用户信息的 Driver 会话名，读取和动作都显式传入该会话。SDK 的隐式共享会话不用于多会话操作。
-- 同一会话切到其他工具时关灯，但保留窗口上下文。本轮完成、中断或失败时，待在执行动作结束后清除快照、结束对应 Driver 会话。失效的会话需要重新观察窗口。
-- 卸载时停止订阅和续期，结束本实例的会话，关闭自有 SDK 实例并释放绑定。启动失败只影响窗口能力，返回 `driver_unavailable`，不能自动改为前台。
-- 进程内模式沿用宿主的 macOS 权限。本轮需在实际运行工具的 OpenCode 服务中确认辅助功能和屏幕录制权限归属。保留上游 MIT 版权及许可声明。
+- 每个插件实例持有一个 Driver。每个 OpenCode `sessionID` 映射到独立、短且不含用户信息的 Driver 会话名。显式开始会话，观察和输入使用同一会话；切换前后台不切换 Driver。
+- 0.76.2 的类型化 `listWindows` 不接受 `session`。Windows 实测在具名会话中调用它会额外创建匿名会话，故改用固定的 `callTool("list_windows", …)` 传入 `session` 和 `pid`，从原始 JSON 数字读取精确的窗口 ID。`getWindowState` 使用类型化接口。
+- 同一会话切到其他工具时关灯，但保留窗口上下文。本轮完成、中断或失败时，等待正在执行的动作结束，再清除快照并结束对应 Driver 会话。会话失效后需要重新观察窗口。
+- 卸载时停止订阅和续期，结束本实例的会话，等待 `shutdown()` 后释放原生绑定。加载失败时所有桌面工具均返回 `driver_unavailable`。
+- macOS 在实际运行工具的服务中核实辅助功能和屏幕录制权限归属；Windows 核实交互会话和进程完整性级别，记录系统阻止投递的具体原因。分发时保留 Driver 的 MIT 声明和原生包随附的 Node 运行时许可说明。
 
 ## 4. 工具设计
 
-继续使用 `desktop` 命名空间。保留现有 7 个工具名，新增 4 个工具。下表是插件层契约，模型不直接调用 SDK，也不接受模型传入任意 Driver 方法名。
+两端在 `desktop` 命名空间注册同一套 **10 个工具**。窗口控件树和窗口截图共用 `desktop_window_state`，主屏截图独立授权。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
 
 ### 4.1 应用与窗口
 
 | 工具 | 主要参数 | 行为 |
 |---|---|---|
-| `desktop_launch`（新增） | `bundleId` | 解析已安装应用身份并授权，调用后台 `launch_app`。应用已运行时优先复用，不自动置前 |
-| `desktop_windows`（新增） | `app` | 支持应用名称、Bundle ID 或 PID。授权后只列该应用的窗口，返回 `target`、标题、尺寸和可见状态 |
-| `desktop_window_state`（新增） | `target`, `includeTree?`, `includeScreenshot?` | 默认只读 AX 树；需要视觉定位时同时取图。返回快照、可操作元素和截图元数据 |
-| `desktop_ax_tree` | `target` 或原 `app`，保留输出限制 | 窗口模式下复用窗口观察逻辑。按 `app` 找到多个可操作窗口时要求先选择，不猜测窗口 |
-| `desktop_screenshot` | `target` 或显式前台 `display` | 按窗口时返回单窗口截图及快照；整屏截图沿用 Swift，使用独立的显示器授权 |
+| `desktop_launch` | `app` | 按名称或 `appId` 解析已安装应用并授权，优先复用运行中的实例。只在可后台启动时调用 `launch_app` |
+| `desktop_windows` | `app` | 支持应用名称、`appId` 或 PID。授权后只列该应用的窗口，返回 `target`、标题、尺寸、可见和最小化状态 |
+| `desktop_window_state` | `target`, `includeTree?`, `includeScreenshot?`, `query?`, `maxDepth?`, `maxElements?` | 调用 `get_window_state`，默认只读 AX / UIA 树，可同时取图或只取窗口截图。返回快照及本次观察结果。树和截图不能同时关闭 |
+| `desktop_screenshot` | `mode:"foreground", display:"primary"` | 独立授权后调用 `get_desktop_state`，只返回主屏图像和元数据 |
 
-应用名称不唯一时只提供必要的身份候选，不读取窗口内容。启动后没有可用窗口时返回应用身份和 `window_not_ready`，不将其误判为启动失败后再次启动。
+应用名称不唯一时只提供必要的身份候选，不读取窗口内容。`desktop_launch` 不接收命令行、启动参数或任意文件路径，启动标识来自本机安装记录。启动后还没有可用窗口时返回应用身份和 `window_not_ready`，不再次启动。
+
+- **macOS：** 按已解析的 Bundle ID 后台启动。
+- **Windows 经典桌面应用：** 使用已核实的可执行文件和 `start_minimized:true`。系统不授予前台锁时返回 `background_unavailable`。最小化后可尝试读取 UIA，不为截图自动还原窗口。
+- **Windows 打包应用：** 由系统代理激活，[不能保证冷启动不抢焦点](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/launch_app.rs#L453-L480)。首版只复用已运行实例，未运行时返回 `background_unavailable`，请用户打开。
 
 ### 4.2 输入与操作
 
-| 工具 | 窗口模式主要参数 | 语义与路由 |
+| 工具 | 主要参数（另需窗口和快照） | 语义与路由 |
 |---|---|---|
-| `desktop_click` | `elementToken` 或 `x,y`，可选 `button,count` | 优先控件动作；没有对应控件时使用窗口截图坐标。带修饰键等后台不支持的组合明确拒绝 |
-| `desktop_type` | `text`，可选 `elementToken` 或 `x,y` | 向明确的可编辑目标插入文字。不能确定输入位置时拒绝，不把插入变成覆盖 |
-| `desktop_set_value`（新增） | `elementToken,value` | 明确替换控件值。适用于 Electron 表单、原生文本框等；区分值已写入与业务已提交 |
-| `desktop_key` | `combo`，可选 `elementToken` | 拆分键名和修饰键，映射 `press_key` 或 `hotkey`。不支持的组合不改投全局键盘 |
-| `desktop_scroll` | `direction,amount,by`，定位用 `elementToken` 或 `x,y` | 使用 Driver 的行、页或语义滚动。旧版像素 `dx,dy` 属于前台接口，不假定它与行数等价 |
-| `desktop_drag` | `fromX,fromY,toX,toY,durationMs?` | 同一窗口内按截图坐标拖拽。Electron 专用路径不可用时返回原因；跨窗口、跨应用拖放不当作后台手势处理 |
+| `desktop_click` | `elementToken` 或 `x,y`，可选 `button,count,modifiers` | 优先控件动作；像素点击使用窗口截图。带修饰键的点击仅开放已验证的前台组合 |
+| `desktop_type` | `text`，可选 `elementToken` 或 `x,y` | 用 `type_text` 向明确的编辑位置插入文字。无法确定位置时拒绝，不把插入变成覆盖或追加 |
+| `desktop_set_value` | `elementToken,value` | 仅后台，显式替换控件值。区分值已写入与业务已提交 |
+| `desktop_key` | `combo`，可选 `elementToken` | 按平台解析键名，映射 `press_key` 或 `hotkey`。例如 macOS `cmd+c`、Windows `ctrl+c`，不静默互换修饰键 |
+| `desktop_scroll` | `direction,amount,by`，定位用 `elementToken` 或 `x,y` | 前后台都按行或页滚动（`by:"line"` 或 `"page"`） |
+| `desktop_drag` | `fromX,fromY,toX,toY`，可选 `durationMs,button,modifiers` | 两端点来自同一窗口截图。带修饰键的拖拽只开放已验证的前台组合；不支持跨窗口或跨应用拖放 |
 
-后台动作共同要求 `target` 和 `snapshotId`，默认 `mode: "background"`。控件令牌与坐标二选一；`desktop_type` 或 `desktop_key` 不给定位信息时，必须能确认目标窗口内的焦点。`desktop_set_value` 只支持控件，不接收坐标。输入参数在工具 schema 与实际运行入口中保持一致。
+所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。点击、拖拽、输入、按键和滚动可显式选择 `mode:"foreground"`。两种投递方式使用相同的窗口定位参数，均不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
 
-`mode: "foreground"` 仅用于 `desktop_screenshot` 和原有的点击、拖拽、输入、按键、滚动工具。前台输入仍需 `target` 用于身份复核，定位参数沿用旧版全局逻辑坐标或 `display` 图像坐标，不接受窗口 `snapshotId` 和 `elementToken`。`display` 截图是独立的整屏观察，不能和窗口 `target` 一起传给 `desktop_screenshot`。
+`desktop_type` 和 `desktop_key` 省略定位信息时必须能确认窗口内的焦点。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
 
 ### 4.3 目标与坐标
 
 ```json
 {
-  "target": { "bundleId": "com.apple.calculator", "pid": 1234, "windowId": "884" },
-  "snapshotId": "s0000002a",
+  "target": { "appId": "com.apple.calculator", "pid": 1234, "windowId": "884" },
+  "snapshotId": "obs-7",
+  "treeSource": "AX",
   "elements": [{ "role": "AXButton", "label": "1", "elementToken": "s0000002a:11" }],
   "image": { "width": 460, "height": 816, "coordinateSpace": "window-image" }
 }
 ```
 
-以上为示例。实际值来自本次观察，截图作为文件内容返回，`image` 只在有图时出现。
+以上为 macOS 示例。Windows 使用相同结构，`treeSource` 为 `UIA`，`windowId` 对应 HWND。`appId` 的取值见第 5 节。截图作为文件内容返回，`image` 只在有图时出现。
 
-1. `windowId` 对外是十进制字符串，在 SDK 边界转为 `bigint`。插件根据实际进程和窗口信息校验归属，不能相信模型填写的 Bundle ID。
-2. 快照按会话、进程和窗口区分，只接受该会话该窗口最新的快照和其中返回的令牌。窗口关闭、进程重启、窗口尺寸变化或快照过期时要求重读。旧令牌不能跨窗口、跨会话复用。
-3. 窗口截图坐标从左上角起算，包含标题栏。优先通过 SDK 限制图片尺寸；只重编码、不缩放时直接传图像像素。如果插件二次缩放，分别按 `Driver 原图宽高 ÷ 返回图宽高` 换算一次，之后交给 Driver 处理 Retina 和窗口偏移。
-4. 没有对应图像的快照不能用于坐标点击。禁止把窗口截图坐标交给旧 `scaleCoord`，后台动作不接受 `display`。前台仍遵循原有显示器坐标约定；迁移时把原有比例缓存按会话和显示器隔离。
-5. 延续当前截图最长边 1280、目标约 80 KB、AX 默认 120 节点及约 30 KB 文本预算。若被截断，返回 `truncated`，支持按需缩小查询范围。压缩不能使元素令牌与快照脱节。
+1. `windowId` 对外是十进制字符串，类型化 SDK 使用 `bigint`，经 `callTool` 传 JSON 时保留整数精度。插件按实际进程和窗口校验归属，不信任调用方填写的身份。
+2. `snapshotId` 是插件为本次窗口观察生成的标识，关联 Driver 的快照、返回的令牌及本次图像信息。只截图时上游可能沿用控件快照，插件仍要区分新旧图像。只接受本会话、该进程和窗口的最新观察；窗口重建、尺寸或 DPI 改变、快照过期时要求重读。
+3. 前后台以窗口截图左上角为原点，按返回图像的像素定位。优先通过 SDK 限制图片尺寸，只重编码时直接传像素。若插件二次缩放，分别按 `Driver 原图宽高 ÷ 返回图宽高` 换算一次，由 Driver 处理 Retina、Windows DPI 和窗口偏移。
+4. 无图快照只能用于控件或已确认焦点的动作。主屏截图标记 `coordinateSpace:"desktop-image"`，不签发窗口 `snapshotId`。不能拿整屏图像定位窗口输入，也不把副屏请求改成截主屏。
+5. 截图最长边 1280，目标约 80 KB；控件树默认最多 120 个节点，文本预算约 30 KB。若被截断，返回 `truncated`，支持按需缩小查询范围。只允许使用本次实际返回的元素令牌。
 
-### 4.4 一次完整调用
+### 4.4 调用示例
+
+**后台计算。** 从本机实际窗口读取按钮令牌，按下按键后核对显示值。
 
 ```text
-desktop_launch(bundleId="com.apple.calculator")      → 后台启动或复用
-desktop_windows(app="com.apple.calculator")           → 选择实际计算器窗口
+desktop_launch(app="com.apple.calculator")           → macOS 后台启动或复用
+desktop_windows(app="com.apple.calculator")          → 选择实际计算器窗口
 desktop_window_state(target)                         → 读取按钮和初始显示值
 desktop_click(target, snapshotId, elementToken)       → 按下当前快照中的“1”
 … 按最新可用快照继续输入 2、3、+、4、5、6、=
 desktop_window_state(target, includeScreenshot=true) → 核对显示值和截图为 579
 ```
 
-在动作改变布局、令牌失效或结果不明确时重新观察。每次读新的窗口快照后只用新令牌。成功的判断依据是显示值 `579`，不是点击调用返回成功。
+Windows 从 `desktop_windows(app="计算器")` 选择已打开的计算器（名称以本机为准），后续步骤相同。布局改变、令牌失效或结果不明确时重新观察。成功的依据是显示值 `579`，不是点击调用返回成功。
+
+**Windows 前台滚动。** 假设选定的 Electron 窗口拒绝后台滚动，且确认没有投递。用户同意前台操作并将该窗口置前后，重新从窗口截图定位，再单独发起前台调用：
+
+```text
+desktop_window_state(target, includeScreenshot=true) → 取得新 snapshotId 和窗口图中的 x,y
+desktop_scroll(target, snapshotId, x, y, direction="down", amount=1, by="page", mode="foreground")
+desktop_window_state(target, includeScreenshot=true) → 核对列表是否向下滚动
+```
 
 ## 5. 授权、前台与中断
 
-### 5.1 从调用到执行
+### 5.1 应用身份与权限资源
 
-1. **解析身份。** 用本地应用信息解析 Bundle ID、PID；启动前按已安装应用识别 Bundle ID。命中现有 `SENSITIVE_BUNDLES` 立即拒绝。
-2. **授权。** 保留 `ctx.permission.assert`、`desktop` 和 Bundle ID 资源。窗口标题、AX 树和截图在授权后读取。权限元数据展示动作、目标应用及模式。涉及 Electron 主进程脚本的后台拖拽应在授权说明中明确标注，并允许按应用关闭该能力。
-3. **串行执行。** 复用现有 `createDesktopMutex`。同一插件实例的 Swift 与 Driver 动作共用队列。等待用户授权时不占用执行队列，取得执行权后重新核对目标与取消状态。
-4. **投递。** 后台只允许明确窗口目标。支持 `delivery_mode` 的调用显式传 `"background"`，不启用短暂前台或批量前台回退。0.76.2 的 `DragInput` 没有 `deliveryMode`，使用固定的 `callTool("drag", …)` 映射；其他缺失参数逐项按 SDK 契约验证。
-5. **返回证据。** 将 Driver 返回结果和下一步可用操作传给模型。对已投递但未确认的动作先观察，不自动再按一次。
+`appId` 是插件从本机解析出的授权资源。应用名称和 PID 只用于查找，不作为持久授权依据。启动前核实安装记录；应用运行后按实际进程重新核实，操作窗口时再校验 `pid + windowId`。
 
-### 5.2 前台是单独的决定
+| 平台 | `appId` | 身份依据 |
+|---|---|---|
+| macOS | Bundle ID，如 `com.apple.calculator` | 按应用包和运行进程核对 |
+| Windows 打包应用 | `win32:aumid:<AUMID>` | 使用具体应用的 AppUserModelID，同一包里的多个应用分别授权 |
+| Windows 经典桌面应用 | `win32:exe:<规范化的可执行文件绝对路径>` | 从安装记录和进程映像核实，不按短文件名、窗口标题或快捷方式命令行授权 |
 
-窗口模式下，普通 `desktop` 授权不等于允许接管鼠标、键盘或截取整个显示器。拟增加 `desktop_foreground`（资源为应用 Bundle ID）和 `desktop_display`（资源为显示器标识）两种 OpenCode 权限动作。实施前验证当前 V2 权限策略能分别询问与拒绝；若无法区分，暂不开放该入口。
+Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/list_apps.rs#L134-L168) 可能返回空 `bundle_id`，也可能按文件名关联安装记录，不能直接沿用 macOS 判断。身份无法确认时返回 `app_unidentified`。敏感应用在询问前拒绝：macOS 沿用 `SENSITIVE_BUNDLES`，Windows 按已核实的应用身份覆盖密码管理器、凭据界面和系统设置。
 
-- 后台不可用：返回 `background_unavailable` 和原因，可建议改用同一窗口的控件操作、请求用户接管或询问是否允许前台。
-- 前台输入：用户选择并通过前台授权后，发起**新的** `mode:"foreground"` 调用。用户将目标窗口置前后由 helper 核对 Bundle ID、PID 和窗口；不匹配就停止。使用窗口截图的坐标不能原样转发给前台工具，需重新获取前台定位信息。
-- 显示器截图：必须显式选择前台模式和 `display`，明确这是整屏观察，不按某个应用的授权推断其他窗口也能被读取。
-- 撤销、超时或取消：不自动换工具重放，尤其是发送、保存、删除类动作。
+### 5.2 授权与前台接管
 
-### 5.3 中断语义
+沿用 [OpenCode V2 的 `ctx.permission.assert`](https://opencode.ai/docs/build/plugins/server#permissions)。权限元数据展示动作、应用和模式；macOS Electron 后台拖拽涉及主进程脚本时明确标注，允许按应用关闭该能力。窗口标题、控件树和图像均在相应授权后读取。
 
-排队取消直接退出；执行中将 `toolCtx.signal` 传给 SDK 异步参数或 Swift 子进程。收到取消立即停止后续动作，等待当前动作结束清理后释放队列。只有实际走过 Swift 全局输入的调用才使用原有 `release-all`，不能用全局释放来清理后台 SDK 手势。
+| 操作 | 需要的权限 | 调用约束 |
+|---|---|---|
+| 启动、列出窗口、读窗口、后台输入 | `desktop`，资源为 `appId` | 只访问已授权应用 |
+| 指定窗口前台输入 | `desktop` 和 `desktop_foreground`，资源均为 `appId` | 必须显式 `mode:"foreground"`，提示可能激活窗口、占用真实键鼠或改变焦点 |
+| 主屏截图 | `desktop_display`，资源为 `primary` | 只接受 `mode:"foreground", display:"primary"`，不带窗口目标，不授予输入权 |
 
-若 SDK 调用已返回取消但目标仍收到后续拖拽或输入，判为验收失败，在解决前不将该能力设为默认。已经发出的动作不声称已撤销。
+三种权限必须能独立询问和拒绝；如果宿主无法区分，暂不开放对应的前台或整屏入口。保留 OpenCode 的拒绝语义。
+
+后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并将目标窗口置前后，插件要求重新观察，再发起**新的**前台调用。
+
+执行前核对实际前台窗口：macOS 核对活动应用及焦点窗口，Windows 用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID。同一应用的另一个窗口也不算匹配。Driver 可能短暂激活目标并尝试恢复焦点，不承诺恢复成功。插件不调用 `bring_to_front` 持续置前。
+
+### 5.3 排队与投递
+
+1. **先授权，再排队。** 复用 `createDesktopMutex`，同一插件实例共享一个动作队列。等待授权时不占用队列，取得执行权后复核取消状态、身份、窗口和快照；前台输入另核对实际焦点。
+2. **绑定窗口。** 将目标映射为 Driver 的精确窗口目标 `pid + window_id`，或按上游接口使用已核实属于该窗口的 `element_token`。`foreground` 只改变投递方式，不把窗口换为 `kind:"desktop"`，也不省略目标让 Driver 猜窗口。
+3. **显式选模式。** 点击、拖拽、文本、单键、组合键和滚动逐次指定 `delivery_mode:"background"` 或 `"foreground"`。省略模式只是后台优先，不能代替严格后台。不开启短暂前台回退或 `run_steps` 的 `foreground_fallback`。`launch_app` 按第 4.1 节单独处理；`set_value` 只走控件，Windows 显式传后台，macOS 不传该接口没有的模式字段。
+4. **按固定版本映射。** [0.76.2 的 TypeScript 契约](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/typescript/src/native/cua_driver_contract.ts)中，`ClickInput` 和 `ScrollInput` 有 `deliveryMode`，`DragInput`、`TypeTextInput`、`PressKeyInput`、`HotkeyInput` 没有。需要补充模式、点击修饰键或滚动令牌时，在 `src/driver.ts` 通过固定白名单调用 `driver.callTool(name, argumentsJson, { signal })`。两端分别验证参数实际生效；无法表达的组合明确拒绝。
+5. **返回证据。** 保留 Driver 报告的投递路径和效果。发送、保存、删除等动作结果未知时先回读，不因拒绝建议、超时或取消而自动重放。
+
+### 5.4 中断语义
+
+排队取消直接退出；执行中将 `toolCtx.signal` 传给 SDK 异步参数或平台 helper 子进程。收到取消立即停止后续动作，待当前动作结束并清理后释放队列。前后台输入都由 Driver 释放本次动作按下的按键和鼠标按钮，插件不发送全局释放事件。
+
+`AbortSignal` 使 Promise 结束不代表原生动作已经停止。两端分别验证拖拽中断、长文本中断和修饰键释放；若取消后仍收到后续输入或出现残留按键，相关路径不开放。已经发出的动作不声称已撤销。
 
 ## 6. 返回契约与失败处理
 
-动作返回 `mode`、`target`、`effect`、`route`，按需附 `evidence`、`committed`、`code`、`reason` 和 `next`。保留原始 SDK 结果中与判断有关的字段，不把整个 SDK 响应或截图 Base64 再打印一遍。
+动作返回 `mode`、`target`、`effect`、`route`，按需附 `evidence`、`committed`、`code`、`reason` 和 `next`。类型化 `click()` 直接返回 `ActionResult`，拒绝时抛出 `DriverError.Tool`；`callTool()` 返回的 `ToolResult` 则需检查 `isError` 和结构化结果。映射时保留判断所需的字段，不重复打印整个 SDK 响应或截图 Base64。
 
 | 情况 | 结果或错误码 | 后续行为 |
 |---|---|---|
 | 控件回读、页面回调或业务状态已证实目标变化 | `effect: confirmed` | 说明证据；输入框写入不等于表单已提交 |
 | 已发送但无法证明应用效果 | `effect: unverifiable` | 请求最新窗口状态，确认后才决定下一步 |
 | 确定未投递 | `effect: refused` | 返回具体原因，不隐式切换前台 |
-| 找不到唯一窗口或目标归属改变 | `window_ambiguous` / `target_changed` | 重新列出并选择窗口 |
+| 身份不明、没有就绪的窗口或存在多个候选 | `app_unidentified` / `window_not_ready` / `window_ambiguous` | 补充身份或重新列出并选择窗口，不重复启动 |
+| 窗口归属、前台窗口或输入焦点不符 | `target_changed` / `target_focus_unconfirmed` | 停止输入，重新确认目标 |
 | 快照过期、坐标来自其他图像 | `stale_snapshot` / `coordinate_mismatch` | 重新观察正确的窗口 |
-| 应用或系统权限不足 | `sensitive_app` / `permission_denied` / `system_permission_missing` | 保留 OpenCode 原有拒绝语义；指明缺失的是哪类权限 |
-| 驱动缺失、后台能力不支持 | `driver_unavailable` / `background_unavailable` | 区分运行环境故障与应用本身不支持 |
+| 请求非主屏的整屏截图 | `unsupported_display` | 提示主屏限制，不改截其他显示器 |
+| 应用或系统权限不足 | `sensitive_app` / `permission_denied` / `system_permission_missing` | 保留 OpenCode 原有拒绝语义；指明缺失的权限 |
+| SDK 或原生绑定无法加载 | `driver_unavailable` | 报告宿主平台、架构及依赖版本，所有桌面工具均不可用 |
+| 后台能力受限、窗口被遮挡或 Windows 完整性级别阻止输入 | `background_unavailable` / `background_occluded` / `background_uipi_blocked` | 保留具体原因，不自动置前或提升权限 |
+| 系统拒绝前台激活或无法安全投递 | `foreground_unavailable` | 停止并提示用户检查目标窗口，不转为全局输入 |
 | 已取消或超时 | `cancelled` / `timeout` | 若可能已投递，标明效果未知，禁止自动重放 |
 
 ## 7. 蓝光和控制权
 
-沿用[已验证的 Hook 与会话事件](./activity-glow.md)，将当前 `runHelper` 中按动作刷新 3 秒 TTL 的做法迁移到插件级活动状态。蓝光表示连续桌面操作阶段，不能用它推断 AI 此后一定不会再调用桌面工具。
+插件通过[已验证的 Hook 与会话事件](./activity-glow.md)维护桌面活动状态。蓝光表示连续桌面操作阶段，不能用它推断 AI 此后一定不会再调用桌面工具。
 
 | 场景 | 反馈 |
 |---|---|
 | 仅解析身份、等待首次授权、列举候选窗口 | 不点亮；从已亮阶段进入权限等待时结束该段提示 |
-| 已授权的后台启动、读窗口、点击、输入 | 持续柔和呼吸；优先显示在目标窗口边缘，不把被遮挡窗口的轮廓画到用户前台上 |
-| 目标被遮挡或暂时无法定位 | 使用低强度屏幕边缘提示，不拉起窗口。首版先采用此样式，窗口跟随通过遮挡测试后再开放 |
-| 显式前台接管、整屏操作 | 所有显示器边缘使用更明显的呼吸光晕 |
+| 已授权的后台启动、读窗口、点击、输入 | 首版在屏幕边缘持续柔和呼吸，不拉起窗口。通过遮挡测试后再开放窗口跟随，避免把被遮挡窗口的轮廓画到前台 |
+| 显式前台接管、主屏截图 | 所有显示器边缘使用更明显的呼吸光晕 |
 | 思考、观察间隔、`commentary`、Code Mode 外层 `execute` | 保持当前提示，不因单次动作结束熄灭 |
 | 实际切到非桌面工具、用户接管、明确的最终回复 | 结束该会话的桌面阶段；仍在执行的动作结束后淡出 |
 | 会话完成、失败、中断、空闲或插件卸载 | 清理相应的活动状态，无其他活动后淡出 |
 
-按 `sessionID` 和调用 `id` 区分活动。`execute.before` 识别实际工具切换，工具内部授权并复核成功后亮起。前台提示优先于后台，某个会话结束不能关闭其他会话的提示。Swift 支持显式显示、切换样式和淡出；插件在活动期间续期，TTL 仅处理宿主异常退出。
+按 `sessionID` 和调用 `id` 区分活动。`execute.before` 识别实际工具切换，工具内部授权并复核成功后亮起。前台提示优先于后台，某个会话结束不能关闭其他会话的提示。macOS Swift 浮层和 Windows Win32 浮层共用显示、切换样式和淡出指令；插件在活动期间续期，TTL 仅处理宿主异常退出。
 
-第一版用工具切换和会话结束事件关灯；只有验证了 `final_answer` 首帧的提供商才提前关灯。不能把 `session.text.started` 当成最终回复，不能靠文本关键词猜测。浮层不得拦截鼠标、抢焦点或进入返回的窗口截图。
+第一版用工具切换和会话结束事件关灯；只有验证了 `final_answer` 首帧的提供商才提前关灯。不能把 `session.text.started` 当成最终回复，不能靠文本关键词猜测。两端浮层均不得拦截鼠标、抢焦点或进入返回的窗口和主屏截图。Driver 的代理光标不能替代会话蓝光。
 
-## 8. 迁移、发布与回退
+## 8. 实施与发布
 
-拟在插件选项中提供 `operationProfile: "legacy" | "window"`，由用户或项目选择，模型不能通过工具参数修改。它选择整个插件的工具契约；单次动作的 `mode: "background" | "foreground"` 只决定窗口模式下如何投递本次操作。
+从 P0 起直接替换当前实现。各阶段只注册已完成的工具，`mode` 仅表示单次调用的前后台选择。发布前必须从源码、构建产物和使用说明中清除以下内容：
+
+- `index.ts` 中直接调用 Swift 执行桌面动作的工具实现、临时截图文件、显示器比例缓存、全局坐标换算和异常输入清理。
+- `helper/main.swift` 中的显示器截图、AX 树遍历、CGEvent 键鼠输入、像素滚动和 `release-all` 命令及其实现，以及对应的构建依赖。
+- 按当前焦点猜测目标、按应用直接读取控件树、按显示器序号输入和使用 `dx,dy` 滚动的参数及示例。
 
 | 阶段 | 实施内容 | 进入下一阶段的条件 |
 |---|---|---|
-| P0：宿主验证 | 锁定 SDK、实际插件内创建与关闭 Driver、窗口枚举、单窗口截图、取消、热重载 | 在 OpenCode 服务内使用宿主已有授权成功；SDK 缺失时旧模式正常；无遗留会话 |
-| P1：只读窗口 | 接入身份识别、后台启动、按应用授权、窗口列表、AX 树、截图和快照 | 两窗口、跨会话、Retina 与副屏定位正确；授权拒绝未读取内容 |
-| P2：后台动作 | 接入点击、插入、赋值、按键、滚动和拖拽，统一结果语义 | 计算器、AppKit、Electron 对照实验通过；明确拒绝的操作无前台副作用 |
-| P3：交互闭环 | 显式前台权限、旧版 Swift 操作、可取消队列、持续蓝光及关灯 | 前后台切换有明确反馈；取消不会继续投递；长思考和工具切换时蓝光正确 |
-| P4：切换默认 | 更新安装说明、工具描述、示例与迁移记录；验证现有用户升级 | 验收表全部符合预期，再把 `operationProfile` 默认值从 `legacy` 切换为 `window` |
-
-迁移期 `legacy` 仍注册原有 7 个工具，沿用之前参数；`window` 注册 11 个工具，缺少窗口目标时给出 `desktop_windows` 的使用提示，不把旧调用默认为全局输入。旧脚本若依赖当前焦点和全局坐标，应固定在 `legacy`，或改成先选窗口再观察。版本回退由用户切回 `legacy` 并重新加载插件，不能由执行失败触发。
+| P0：替换引擎 | 移除 Swift 桌面动作及插件调用链，锁定两端原生包，在 OpenCode 服务中创建 Driver，验证具名会话、取消、卸载和热重载 | 真实服务可加载且无遗留会话；缺包能定位到架构和版本，无法绕过 Driver 执行动作 |
+| P1：只读窗口 | 应用身份与授权、窗口列表、AX / UIA、单窗口截图和快照 | 双窗口、跨会话、Retina、混合 DPI 和副屏窗口定位正确；拒绝授权未读取内容 |
+| P2：后台动作 | 接入后台启动、点击、插入、赋值、按键、滚动和拖拽，验证串行与取消 | 两端计算器、原生控件和 Electron 用例按平台得出预期结果；不支持时明确拒绝，无前台副作用 |
+| P3：前台与反馈 | 同一 Driver 显式前台输入、独立主屏观察、两端蓝光和取消清理 | 权限可独立拒绝；真实前台输入可回读；失焦停止；中断无残留；蓝光正确收尾 |
+| P4：按平台发布 | 核对安装说明、工具描述、示例和实际发布产物；验证两端全新安装 | 两端工具契约一致，每个平台通过对应验收后再宣告支持 |
 
 ## 9. 验收清单
 
 | 用例 | 通过标准 |
 |---|---|
-| 真实宿主 | `bun install`、`./build.sh`、OpenCode 插件加载、Code Mode 调用和卸载均成功；缺少原生依赖时能识别故障 |
-| 计算器 | 从 0 输入 `123 + 456 =`，AX 与窗口截图均为 `579`，前台应用未切到计算器 |
-| 真实并行输入 | 用户在前台测试编辑器连续输入一段已知文本；后台执行点击、输入和拖拽。前台内容无丢字、串字，鼠标未被移走，无意外置前或 Space 切换 |
-| AppKit | 中文写入并改写，滑块、列表与自绘区域有效；按下、移动、释放配对，坐标无标题栏偏移 |
-| Electron | 普通列表可滚动；允许 Inspector 的画布拖拽记录 6 次 `buttons=1`，圆点到目标位置。禁用 Inspector 或 Canvas 滚轮不支持时明确拒绝，无全局回退 |
-| 快照与坐标 | 同一应用双窗口、窗口关闭重开、跨会话复用令牌、截图缩放、Retina 与副屏均不会误操作其他窗口 |
-| 权限 | 敏感应用默认拒绝；普通应用授权不自动授予前台和整屏权限；授权期间窗口被替换时停止 |
-| 取消与退出 | 分别在排队、拖拽、长文本输入时停止；无后续动作、残留按键或光晕。下一次调用可以正常执行 |
+| 真实宿主 | 两端 `bun install`，macOS `./build.sh`、Windows `.\build.ps1`，各自完成 OpenCode 服务加载、Code Mode 调用、卸载和重载；缺少原生依赖时能识别故障 |
+| 应用身份与启动 | macOS 核对 Bundle ID；Windows 区分同名不同路径的程序和同包不同 AUMID。经典应用无法获得前台锁时不启动，打包应用冷启动受限时提示用户打开 |
+| 计算器 | 两端从 0 输入 `123 + 456 =`，AX 或 UIA 与窗口截图均为 `579`，前台应用未切到计算器 |
+| 真实并行输入 | 用户在前台编辑器连续输入已知文本，后台执行点击、输入和拖拽。前台内容无丢字、串字，鼠标未被移走，无意外置前或桌面切换 |
+| 原生控件 | macOS AppKit、Windows Win32 / WPF 和 WinUI 3 验证中文插入与替换、滑块、列表和自绘区域；非空文本插入不误覆盖或追加；不支持的路径给出原因 |
+| macOS Electron | 普通列表可滚动；允许 Inspector 的画布拖拽记录 6 次 `buttons=1`，圆点到目标位置。禁用 Inspector 或 Canvas 滚轮不支持时明确拒绝 |
+| Windows Electron | 验证 UIA 点击、被遮挡窗口、文本、组合键、滚动和拖拽；记录实际效果或明确拒绝。后台拒绝后无前台输入，另行授权后验证前台路径 |
+| 指定窗口前台 | 两端逐项验证点击、修饰键、拖拽、输入、单键、组合键、行页滚动。核对 Driver 路由和控件回读；授权期间换到同进程其他窗口、窗口被替换或系统拒绝激活时停止 |
+| 快照与坐标 | 双窗口、重开、跨会话、截图缩放、Retina、Windows 100% / 150% 混合 DPI 和副屏窗口分别验证前后台落点；过期令牌及整屏坐标不能用于输入 |
+| 权限和主屏 | 敏感应用默认拒绝；应用、前台、主屏权限能独立拒绝。主屏只读，副屏整屏请求明确拒绝；Windows UIPI 阻止输入时不自动提权 |
+| 取消与退出 | 两端分别在排队、前后台拖拽、长文本输入和持有修饰键时停止；无后续输入、残留按键、会话或光晕。下一次调用正常 |
 | 蓝光 | 截图 → 思考 10 秒 → 进度说明 → 点击持续亮；转 Shell 后灭；再次读窗口重亮。最后一步为截图、会话中断及多会话并发均正确收尾 |
-| 兼容性 | 旧版工具在 `legacy` 下按原有语义运行；窗口模式的授权拒绝、超时和不支持结果均不会隐式切换为旧版动作 |
+| 单一执行引擎 | 两端各注册第 4 节的 10 个工具，无别名或版本开关。平台 helper 不含截图、读树或输入命令。移除 Driver 依赖后，任何桌面调用均无法执行 |
+| 参数约束 | 缺少目标或快照的输入、数字显示器序号和 `dx,dy` 滚动均在投递前拒绝，不推断当前焦点或自动换算 |
 
-**首个可交付里程碑是 P0 + P1。** 先让真实 OpenCode 插件稳定地获得目标窗口、AX 和截图，再提交改变应用状态的工具。待基础版本验收后，再评估窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮的独立补充方案。
+**首个可交付里程碑是 P0 + P1。** 先让真实 OpenCode 插件在两端稳定获得目标窗口、控件树和截图，再接入改变应用状态的工具。窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮留待基础版本验收后评估。

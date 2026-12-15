@@ -1,0 +1,96 @@
+import { execFile } from "node:child_process"
+import { win32 } from "node:path"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+import { z } from "zod"
+import { checkCancelled, DesktopError } from "./errors"
+
+const execute = promisify(execFile)
+const binary = fileURLToPath(new URL(
+  process.platform === "win32" ? "../bin/cua-helper.exe" : "../bin/cua-helper", import.meta.url,
+))
+
+const identity = z.object({
+  appId: z.string().min(1),
+  name: z.string().min(1),
+  pid: z.int().positive(),
+  started: z.string().min(1),
+  executable: z.string().optional(),
+  integrity: z.int().nullish(),
+  dpi: z.number().positive().nullish(),
+})
+
+export type App = z.infer<typeof identity>
+
+const SENSITIVE_BUNDLES = new Set([
+  "com.1password.1password",
+  "com.agilebits.onepassword7",
+  "com.agilebits.onepassword4",
+  "com.bitwarden.desktop",
+  "com.lastpass.LastPass",
+  "com.dashlane.Dashlane",
+  "com.callpod.keeper",
+  "org.keepassxc.keepassxc",
+  "in.sinew.Enpass-Desktop",
+  "com.nordpass.NordPass",
+  "ch.protonpass.app",
+  "com.apple.Passwords",
+  "com.apple.keychainaccess",
+  "com.apple.systempreferences",
+  "com.apple.Wallet",
+  "com.apple.SecurityAgent",
+].map(id => id.toLowerCase()))
+
+const SENSITIVE_EXECUTABLES = new Set([
+  "1password.exe", "agile1pagent.exe", "bitwarden.exe", "lastpass.exe", "dashlane.exe",
+  "keeper.exe", "keeperpasswordmanager.exe", "keepass.exe", "keepassxc.exe", "enpass.exe",
+  "nordpass.exe", "proton pass.exe", "protonpass.exe",
+  "credentialuibroker.exe", "credui.exe", "logonui.exe", "consent.exe", "vaultcmd.exe",
+  "systemsettings.exe", "useraccountcontrolsettings.exe", "control.exe",
+])
+
+export function isSensitive(app: App) {
+  const id = app.appId.toLowerCase()
+  if (SENSITIVE_BUNDLES.has(id)) return true
+  if (id.startsWith("win32:exe:")) return SENSITIVE_EXECUTABLES.has(win32.basename(id))
+  if (!id.startsWith("win32:aumid:")) return false
+  const aumid = id.slice("win32:aumid:".length)
+  return SENSITIVE_EXECUTABLES.has(app.executable?.toLowerCase() ?? "")
+    || /^(windows\.immersivecontrolpanel|microsoft\.windows\.creddialoghost|microsoft\.accountscontrol)/.test(aumid)
+    || /1password|bitwarden|lastpass|dashlane|keeperpassword|keepass|enpass|nordpass|protonpass/.test(aumid)
+}
+
+async function run(args: string[], signal: AbortSignal): Promise<App[]> {
+  checkCancelled(signal)
+  let stdout: string
+  try {
+    const result = await execute(binary, args, { encoding: "utf8", signal, timeout: 10_000, windowsHide: true })
+    stdout = result.stdout
+  } catch (error) {
+    checkCancelled(signal)
+    if ((error as { killed?: boolean }).killed) throw new DesktopError("timeout", "核对应用身份超时。")
+    throw new DesktopError("helper_failed", `无法运行 ${binary}，请先构建当前平台的 helper。`)
+  }
+  const result = JSON.parse(stdout)
+  if (result.code) throw new DesktopError(result.code, result.reason)
+  return z.array(identity).parse(result.apps)
+}
+
+export const helper = {
+  resolve(query: string, signal: AbortSignal) {
+    return run(["resolve", query], signal)
+  },
+
+  async verify(apps: App[], windowId: string | undefined, signal: AbortSignal) {
+    const args = ["verify", apps.map(app => app.pid).join(",")]
+    if (windowId) args.push(windowId)
+    const current = await run(args, signal)
+    const verified = current.filter(app => apps.some(
+      before => before.pid === app.pid && before.appId === app.appId && before.started === app.started,
+    ))
+    if (!verified.length) throw new DesktopError("target_changed", "进程已更换或窗口不再属于目标应用，请重新列出窗口。")
+    if (verified.some(app => app.integrity === null))
+      throw new DesktopError("system_permission_missing", "Windows 拒绝读取目标进程的完整性级别。")
+    return verified
+  },
+}
