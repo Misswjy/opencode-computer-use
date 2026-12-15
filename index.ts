@@ -171,9 +171,46 @@ function fail(result: HelperResult): never {
   throw new Error(`[${result.code ?? "error"}] ${result.error ?? "desktop helper failed"}`)
 }
 
+function waitForTurn(previous: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new Error("[cancelled] desktop action cancelled"))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error("[cancelled] desktop action cancelled"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    previous.then(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    })
+  })
+}
+
+function createDesktopMutex() {
+  let tail: Promise<void> = Promise.resolve()
+
+  return async function withDesktopLock<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    if (signal.aborted) throw new Error("[cancelled] desktop action cancelled")
+
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const previous = tail
+    // Chain only non-rejecting turn promises so one failed action can never poison the queue.
+    tail = previous.then(() => current)
+
+    try {
+      await waitForTurn(previous, signal)
+      if (signal.aborted) throw new Error("[cancelled] desktop action cancelled")
+      return await task()
+    } finally {
+      release()
+    }
+  }
+}
+
 export default Plugin.define({
   id: "computer-use",
   async setup(ctx) {
+    const withDesktopLock = createDesktopMutex()
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "desktop",
@@ -193,34 +230,35 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { display } = input as { display?: number }
-          const target = await prepareApp(ctx, toolCtx, "desktop_screenshot")
-          await mkdir(SHOT_DIR, { recursive: true })
-          const args = ["screenshot", "--out", SHOT_PATH, "--quality", "0.72", "--expect-bundle", target.bundleId]
-          if (display !== undefined) args.push("--display", String(display))
-          const result = await runHelper(args, toolCtx.signal)
-          if (!result.ok) fail(result)
-          const bytes = await readFile(SHOT_PATH)
-          const meta = {
-            width: result.width,
-            height: result.height,
-            display: result.display,
-            displays: result.displays,
-            note: "图像像素与点击坐标 1:1；操作后请再次截屏确认。",
-          }
-          return {
-            content: [
-              { type: "text" as const, text: JSON.stringify(meta) },
-              {
-                type: "file" as const,
-                uri: `data:image/jpeg;base64,${bytes.toString("base64")}`,
-                mime: "image/jpeg",
-                name: "screenshot.jpg",
-              },
-            ],
-          }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { display } = input as { display?: number }
+            const target = await prepareApp(ctx, toolCtx, "desktop_screenshot")
+            await mkdir(SHOT_DIR, { recursive: true })
+            const args = ["screenshot", "--out", SHOT_PATH, "--quality", "0.72", "--expect-bundle", target.bundleId]
+            if (display !== undefined) args.push("--display", String(display))
+            const result = await runHelper(args, toolCtx.signal)
+            if (!result.ok) fail(result)
+            const bytes = await readFile(SHOT_PATH)
+            const meta = {
+              width: result.width,
+              height: result.height,
+              display: result.display,
+              displays: result.displays,
+              note: "图像像素与点击坐标 1:1；操作后请再次截屏确认。",
+            }
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(meta) },
+                {
+                  type: "file" as const,
+                  uri: `data:image/jpeg;base64,${bytes.toString("base64")}`,
+                  mime: "image/jpeg",
+                  name: "screenshot.jpg",
+                },
+              ],
+            }
+          }),
       })
 
       editor.add({
@@ -241,22 +279,23 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { app, depth, maxNodes, all } = input as {
-            app?: string
-            depth?: number
-            maxNodes?: number
-            all?: boolean
-          }
-          const target = await prepareApp(ctx, toolCtx, "desktop_ax_tree", app)
-          const args = ["ax-tree", "--app", String(target.pid), "--expect-bundle", target.bundleId]
-          if (depth !== undefined) args.push("--depth", String(depth))
-          if (maxNodes !== undefined) args.push("--max-nodes", String(maxNodes))
-          if (all) args.push("--all")
-          const result = await runHelper(args, toolCtx.signal)
-          if (!result.ok) fail(result)
-          return { content: String(result.text ?? "") }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { app, depth, maxNodes, all } = input as {
+              app?: string
+              depth?: number
+              maxNodes?: number
+              all?: boolean
+            }
+            const target = await prepareApp(ctx, toolCtx, "desktop_ax_tree", app)
+            const args = ["ax-tree", "--app", String(target.pid), "--expect-bundle", target.bundleId]
+            if (depth !== undefined) args.push("--depth", String(depth))
+            if (maxNodes !== undefined) args.push("--max-nodes", String(maxNodes))
+            if (all) args.push("--all")
+            const result = await runHelper(args, toolCtx.signal)
+            if (!result.ok) fail(result)
+            return { content: String(result.text ?? "") }
+          }),
       })
 
       editor.add({
@@ -284,43 +323,44 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { fromX, fromY, toX, toY, display, durationMs, button, modifiers } = input as {
-            fromX: number
-            fromY: number
-            toX: number
-            toY: number
-            display?: number
-            durationMs?: number
-            button?: string
-            modifiers?: string[]
-          }
-          const target = await prepareApp(ctx, toolCtx, "desktop_drag")
-          const args = [
-            "drag",
-            "--from-x", String(fromX),
-            "--from-y", String(fromY),
-            "--to-x", String(toX),
-            "--to-y", String(toY),
-            "--expect-bundle", target.bundleId,
-          ]
-          if (display !== undefined) args.push("--display", String(display))
-          if (durationMs !== undefined) args.push("--duration", String(durationMs))
-          if (button) args.push("--button", button)
-          if (modifiers && modifiers.length > 0) args.push("--mods", modifiers.join(","))
-          const result = await runHelper(args, toolCtx.signal)
-          if (!result.ok) fail(result)
-          return {
-            content: JSON.stringify({
-              ok: true,
-              from: result.from,
-              to: result.to,
-              durationMs: result.durationMs,
-              button: result.button,
-              modifiers: result.mods ?? [],
-            }),
-          }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { fromX, fromY, toX, toY, display, durationMs, button, modifiers } = input as {
+              fromX: number
+              fromY: number
+              toX: number
+              toY: number
+              display?: number
+              durationMs?: number
+              button?: string
+              modifiers?: string[]
+            }
+            const target = await prepareApp(ctx, toolCtx, "desktop_drag")
+            const args = [
+              "drag",
+              "--from-x", String(fromX),
+              "--from-y", String(fromY),
+              "--to-x", String(toX),
+              "--to-y", String(toY),
+              "--expect-bundle", target.bundleId,
+            ]
+            if (display !== undefined) args.push("--display", String(display))
+            if (durationMs !== undefined) args.push("--duration", String(durationMs))
+            if (button) args.push("--button", button)
+            if (modifiers && modifiers.length > 0) args.push("--mods", modifiers.join(","))
+            const result = await runHelper(args, toolCtx.signal)
+            if (!result.ok) fail(result)
+            return {
+              content: JSON.stringify({
+                ok: true,
+                from: result.from,
+                to: result.to,
+                durationMs: result.durationMs,
+                button: result.button,
+                modifiers: result.mods ?? [],
+              }),
+            }
+          }),
       })
 
       editor.add({
@@ -347,34 +387,35 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { x, y, display, button, count, modifiers } = input as {
-            x: number
-            y: number
-            display?: number
-            button?: string
-            count?: number
-            modifiers?: string[]
-          }
-          const target = await prepareApp(ctx, toolCtx, "desktop_click")
-          const args = ["click", "--x", String(x), "--y", String(y), "--expect-bundle", target.bundleId]
-          if (display !== undefined) args.push("--display", String(display))
-          if (button) args.push("--button", button)
-          if (count) args.push("--count", String(count))
-          if (modifiers && modifiers.length > 0) args.push("--mods", modifiers.join(","))
-          const result = await runHelper(args, toolCtx.signal)
-          if (!result.ok) fail(result)
-          return {
-            content: JSON.stringify({
-              ok: true,
-              x: result.x,
-              y: result.y,
-              button: result.button,
-              count: result.count,
-              modifiers: result.mods ?? [],
-            }),
-          }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { x, y, display, button, count, modifiers } = input as {
+              x: number
+              y: number
+              display?: number
+              button?: string
+              count?: number
+              modifiers?: string[]
+            }
+            const target = await prepareApp(ctx, toolCtx, "desktop_click")
+            const args = ["click", "--x", String(x), "--y", String(y), "--expect-bundle", target.bundleId]
+            if (display !== undefined) args.push("--display", String(display))
+            if (button) args.push("--button", button)
+            if (count) args.push("--count", String(count))
+            if (modifiers && modifiers.length > 0) args.push("--mods", modifiers.join(","))
+            const result = await runHelper(args, toolCtx.signal)
+            if (!result.ok) fail(result)
+            return {
+              content: JSON.stringify({
+                ok: true,
+                x: result.x,
+                y: result.y,
+                button: result.button,
+                count: result.count,
+                modifiers: result.mods ?? [],
+              }),
+            }
+          }),
       })
 
       editor.add({
@@ -390,13 +431,14 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { text } = input as { text: string }
-          const target = await prepareApp(ctx, toolCtx, "desktop_type")
-          const result = await runHelper(["type", "--text", text, "--expect-bundle", target.bundleId], toolCtx.signal)
-          if (!result.ok) fail(result)
-          return { content: JSON.stringify({ ok: true, typed: result.typed }) }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { text } = input as { text: string }
+            const target = await prepareApp(ctx, toolCtx, "desktop_type")
+            const result = await runHelper(["type", "--text", text, "--expect-bundle", target.bundleId], toolCtx.signal)
+            if (!result.ok) fail(result)
+            return { content: JSON.stringify({ ok: true, typed: result.typed }) }
+          }),
       })
 
       editor.add({
@@ -413,13 +455,14 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { combo } = input as { combo: string }
-          const target = await prepareApp(ctx, toolCtx, "desktop_key")
-          const result = await runHelper(["key", "--combo", combo, "--expect-bundle", target.bundleId], toolCtx.signal)
-          if (!result.ok) fail(result)
-          return { content: JSON.stringify({ ok: true, combo: result.combo }) }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { combo } = input as { combo: string }
+            const target = await prepareApp(ctx, toolCtx, "desktop_key")
+            const result = await runHelper(["key", "--combo", combo, "--expect-bundle", target.bundleId], toolCtx.signal)
+            if (!result.ok) fail(result)
+            return { content: JSON.stringify({ ok: true, combo: result.combo }) }
+          }),
       })
 
       editor.add({
@@ -438,22 +481,23 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input, toolCtx) => {
-          const { dy, dx, x, y, display } = input as {
-            dy?: number
-            dx?: number
-            x?: number
-            y?: number
-            display?: number
-          }
-          const target = await prepareApp(ctx, toolCtx, "desktop_scroll")
-          const args = ["scroll", "--dy", String(dy ?? 0), "--dx", String(dx ?? 0), "--expect-bundle", target.bundleId]
-          if (x !== undefined && y !== undefined) args.push("--x", String(x), "--y", String(y))
-          if (display !== undefined) args.push("--display", String(display))
-          const result = await runHelper(args, toolCtx.signal)
-          if (!result.ok) fail(result)
-          return { content: JSON.stringify({ ok: true, dx: result.dx, dy: result.dy }) }
-        },
+        execute: (input, toolCtx) =>
+          withDesktopLock(toolCtx.signal, async () => {
+            const { dy, dx, x, y, display } = input as {
+              dy?: number
+              dx?: number
+              x?: number
+              y?: number
+              display?: number
+            }
+            const target = await prepareApp(ctx, toolCtx, "desktop_scroll")
+            const args = ["scroll", "--dy", String(dy ?? 0), "--dx", String(dx ?? 0), "--expect-bundle", target.bundleId]
+            if (x !== undefined && y !== undefined) args.push("--x", String(x), "--y", String(y))
+            if (display !== undefined) args.push("--display", String(display))
+            const result = await runHelper(args, toolCtx.signal)
+            if (!result.ok) fail(result)
+            return { content: JSON.stringify({ ok: true, dx: result.dx, dy: result.dy }) }
+          }),
       })
     })
   },
