@@ -4,6 +4,8 @@
 
 > 状态：MVP / 早期版本。已在本机 macOS + Apple Silicon + OpenCode v2.5.1 上实测，其他环境欢迎反馈。
 
+下一版设计见[后台优先的 macOS 桌面操作重写方案](./docs/rewrite-plan.md)，包含 Cua Driver 接入、工具接口、蓝光、迁移与验收标准。下文描述当前版本。
+
 ## 功能
 
 插件在 `desktop` 命名空间下注册 7 个工具：
@@ -23,12 +25,18 @@
 - **应用级授权**：任何 `desktop_*` 操作前，按目标 App 的 Bundle ID 通过 `ctx.permission.assert` 向用户请求授权；helper 执行前用 `--expect-bundle` 二次校验前台/目标应用，防止授权后应用被切换；密码管理器、Keychain Access、系统设置、Wallet 等敏感 App 默认拒绝
 - **紧急停止与残留清理**：OpenCode 停止工具调用时会把 AbortSignal 传给 helper 子进程；helper 收到 SIGTERM/SIGINT 会释放已按下的鼠标按键和修饰键，插件在异常结束/超时后还会 best-effort 执行 `release-all` 兜底
 - **动作串行化**：插件层互斥锁保证同一时刻只执行一个 `desktop_*` 动作；权限等待、helper 失败、超时、取消或异常退出时都会释放锁，排队中取消也会立即返回
-- **屏幕边缘呼吸光晕**：每次主动操作时，所有显示器四周出现从边缘向内衰减的微蓝色渐变光晕，带呼吸脉动，动作结束约 3 秒后淡出；独立透明浮层，不拦截鼠标、不抢焦点
+- **屏幕边缘呼吸光晕**：每次主动操作时，所有显示器四周出现从边缘向内衰减的微蓝色渐变光晕，带呼吸脉动，最后一次触发约 3 秒后淡出；独立透明浮层，不拦截鼠标、不抢焦点。持续显示方案见[蓝光设计草案](./docs/activity-glow.md)
 - **截图压缩与坐标换算**：截图默认最长边 ≤ 1280、JPEG quality 0.45，超过 80KB 时自动降质量；返回值带 `scale` / `scaleX` / `scaleY`，使用截图坐标点击/拖拽/滚动时带上同一个 `display`，插件自动换算逻辑坐标
 - **多显示器支持**：副屏使用 `display` + 该显示器截图内坐标；主显示器使用截图坐标时也要传 `display`
 - **AX 树定位**：返回元素中心全局坐标，可直接传给 `click` / `drag`
 - **修饰键**：`cmd` / `ctrl` / `alt` / `shift` / `fn`，例如 `modifiers: ["ctrl"]` 左键点击模拟 macOS 右键菜单
 - **单二进制 helper**：全部桌面动作在同一个 Swift 二进制中，ad-hoc 签名
+
+## 后台操作实验
+
+当前插件可以读取指定应用的 AX 树，截图和键鼠操作仍面向前台桌面。[macOS 后台操作实验记录](./docs/background-computer-use.md) 包含计算器、AppKit 和 Electron 的实测截图、焦点检查及拖拽限制。实验能力尚未接入插件。
+
+后续的 [Cua Driver 源码与对照实验](./docs/cua-driver-macos.md) 验证了 Electron 画布拖拽，记录了后台输入、滚动的适用范围及 OpenCode 接入建议。
 
 ## 环境要求
 
