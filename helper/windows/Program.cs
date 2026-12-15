@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 internal static class Program
 {
@@ -13,6 +14,10 @@ internal static class Program
     const uint TokenQuery = 8;
     const int TokenIntegrityLevel = 25;
     const uint Root = 2;
+    const int ExtendedFrameBounds = 9;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
 
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
@@ -35,6 +40,7 @@ internal static class Program
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
 
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static readonly StringComparer Equal = StringComparer.OrdinalIgnoreCase;
@@ -73,6 +79,47 @@ internal static class Program
         return value;
     }
 
+    // App Paths stores executable registrations. Never parse a shortcut command line.
+    static void AppPaths(RegistryKey hive, string query, List<object> apps)
+    {
+        using (var paths = hive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"))
+        {
+            if (paths == null) return;
+            foreach (string key in paths.GetSubKeyNames())
+            using (var entry = paths.OpenSubKey(key))
+            {
+                string path = entry == null ? null : entry.GetValue(null) as string;
+                if (String.IsNullOrEmpty(path)) continue;
+                path = path.Trim().Trim('"');
+                if (path.Length < 4 || path[1] != ':' || path[2] != '\\' ||
+                    !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) continue;
+                path = Path.GetFullPath(path);
+                // Windows 11 also registers packaged apps (e.g. Notepad) in App Paths.
+                // They must be resolved through the specific AppsFolder AUMID below.
+                if (path.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                string appId = "win32:exe:" + path;
+                string name = Path.GetFileNameWithoutExtension(path);
+                if (Equal.Equals(query, appId) || Equal.Equals(query, name) || Equal.Equals(query, Path.GetFileName(path)))
+                    apps.Add(new { appId, name });
+            }
+        }
+    }
+
+    static void Installed(string query, List<object> apps)
+    {
+        AppPaths(Registry.CurrentUser, query, apps);
+        AppPaths(Registry.LocalMachine, query, apps);
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+        foreach (dynamic item in shell.NameSpace("shell:AppsFolder").Items())
+        {
+            string id = item.Path;
+            if (String.IsNullOrEmpty(id) || !id.Contains("!") || id.Contains("\\")) continue;
+            string appId = "win32:aumid:" + id;
+            string name = item.Name;
+            if (Equal.Equals(query, appId) || Equal.Equals(query, name)) apps.Add(new { appId, name });
+        }
+    }
+
     static object Identify(int pid, string query, IntPtr window)
     {
         int session;
@@ -109,6 +156,7 @@ internal static class Program
                 && !Equal.Equals(query, stem) && !Equal.Equals(query, executable)) return null;
 
             uint? dpi = null;
+            object windowSize = null;
             if (window != IntPtr.Zero)
             {
                 int owner;
@@ -116,8 +164,14 @@ internal static class Program
                     return null;
                 dpi = GetDpiForWindow(window);
                 if (dpi == 0) return null;
+                // Match Cua's window_bounds in physical pixels, not a DPI-virtualized client rectangle.
+                Rect rect;
+                if (DwmGetWindowAttribute(window, ExtendedFrameBounds, out rect, Marshal.SizeOf(typeof(Rect))) == 0
+                    && rect.Right > rect.Left && rect.Bottom > rect.Top)
+                    windowSize = new { width = rect.Right - rect.Left, height = rect.Bottom - rect.Top };
             }
-            return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), dpi };
+            int? hostIntegrity = window == IntPtr.Zero ? null : Integrity(Process.GetCurrentProcess().Handle);
+            return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), hostIntegrity, dpi, windowSize };
         }
         finally { CloseHandle(process); }
     }
@@ -131,7 +185,11 @@ internal static class Program
 
         var apps = new List<object>();
         int pid;
-        if (args.Length == 2 && args[0] == "resolve")
+        if (args.Length == 2 && args[0] == "installed")
+        {
+            Installed(args[1], apps);
+        }
+        else if (args.Length == 2 && args[0] == "resolve")
         {
             if (int.TryParse(args[1], out pid)) apps.Add(Identify(pid, null, IntPtr.Zero));
             else
@@ -148,7 +206,7 @@ internal static class Program
             foreach (string value in args[1].Split(','))
                 if (int.TryParse(value, out pid)) apps.Add(Identify(pid, null, new IntPtr(unchecked((long)hwnd))));
         }
-        else return new { code = "bad_args", reason = "Expected status, resolve or verify." };
+        else return new { code = "bad_args", reason = "Expected status, installed, resolve or verify." };
         apps.RemoveAll(app => app == null);
         return new { apps };
     }

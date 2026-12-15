@@ -2,7 +2,7 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。先按应用授权，再选定窗口，在后台读取控件树或窗口截图。
 
-**当前进度：P0 + P1，只读窗口。** 已在 Windows 11 x64 的 OpenCode 2.5.1 服务中验证双窗口读取。macOS Apple Silicon 待真机验收。启动应用、键鼠输入、整屏截图和蓝光提示属于后续阶段。
+**当前对 OpenCode 开放的能力：P0 + P1，只读窗口。** 已在 Windows 11 x64 的 OpenCode 2.5.1 服务中验证双窗口读取。P2 后台动作正在独立测试，待双平台只读验收通过后再注册。
 
 设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。Cua Driver 是唯一执行引擎，旧版工具接口已移除。
 
@@ -85,7 +85,19 @@ bun run typecheck
 bun test
 ```
 
-`index.ts` 负责插件和会话生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责进程内 SDK、窗口观察和快照。`helper/main.swift` 与 `helper/windows/Program.cs` 负责本机身份及权限核对。构建产物位于 `bin/`。
+在本机交互桌面构建好 helper 后，可分别运行两项真机验收：
+
+```sh
+bun run test:desktop
+bun run test:background
+```
+
+- `test:desktop` 启动隔离的 OpenCode 服务和本地模型响应桩，验证授权拒绝、Code Mode、两个窗口的控件及截图内容、重载后再次读取。若 `opencode` 不在 PATH，将 CLI 可执行文件的绝对路径作为第一个参数传入。接入副屏时 B 窗口放在副屏；缺少副屏、Retina 或 Windows 100% / 150% 混合 DPI 时会打印对应的 `SKIP`。
+- `test:background` 在独立 Bun 进程中调用内部 P2 实现，操作测试程序的 B 窗口，核对应用回调、控件回读和 A 窗口状态。Windows 分别运行 WinForms 与 WPF，macOS 使用 AppKit，需另核对运行 Bun 的宿主权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
+
+两个脚本在系统临时目录下构建独立测试程序。`bun test` 不会启动这些窗口。
+
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、窗口观察与快照，`src/actions.ts` 负责后台动作的参数和结果映射。平台 helper 负责身份、窗口尺寸及权限核对。构建产物位于 `bin/`。
 
 历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [蓝光设计](./docs/activity-glow.md)
 

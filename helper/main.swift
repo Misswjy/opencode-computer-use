@@ -10,6 +10,24 @@ func respond(_ value: [String: Any]) -> Never {
     exit(0)
 }
 
+func installed(_ query: String) -> [[String: String]] {
+    let files = FileManager.default
+    var urls: [URL] = []
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) { urls.append(url) }
+    let roots = files.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask, .systemDomainMask])
+    for root in roots + roots.map({ $0.appendingPathComponent("Utilities") }) {
+        urls += (try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+    }
+    return urls.compactMap { url in
+        guard url.pathExtension == "app", let bundle = Bundle(url: url),
+              let id = bundle.bundleIdentifier, !id.isEmpty, bundle.executableURL != nil else { return nil }
+        let name = (files.displayName(atPath: url.path) as NSString).deletingPathExtension
+        let names = [id, name, url.deletingPathExtension().lastPathComponent]
+        guard names.contains(where: { $0.caseInsensitiveCompare(query) == .orderedSame }) else { return nil }
+        return ["appId": id, "name": name]
+    }
+}
+
 func identify(_ app: NSRunningApplication, query: String? = nil) -> [String: Any]? {
     guard !app.isTerminated, app.processIdentifier > 0,
           let url = app.bundleURL, let id = app.bundleIdentifier, !id.isEmpty,
@@ -23,6 +41,7 @@ func identify(_ app: NSRunningApplication, query: String? = nil) -> [String: Any
     return [
         "appId": id, "name": name, "pid": app.processIdentifier,
         "started": String(started.timeIntervalSince1970),
+        "electron": FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path),
     ]
 }
 
@@ -36,7 +55,8 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
           record[kCGWindowNumber as String] as? CGWindowID == id,
           record[kCGWindowOwnerPID as String] as? pid_t == pid else { return nil }
     if let bounds = record[kCGWindowBounds as String] as? [String: Any],
-       let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) {
+       let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), !rect.isEmpty {
+        info["windowSize"] = ["width": rect.width, "height": rect.height]
         let center = CGPoint(x: rect.midX, y: rect.midY)
         for screen in NSScreen.screens {
             if let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
@@ -52,6 +72,8 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
 switch args.first {
 case "status":
     respond(["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()])
+case "installed" where args.count == 2:
+    respond(["apps": installed(args[1])])
 case "resolve" where args.count == 2:
     if let pid = pid_t(args[1]) {
         respond(["apps": [verify(pid, window: nil)].compactMap { $0 }])
@@ -63,5 +85,5 @@ case "verify" where args.count == 2 || args.count == 3:
     let window = args.count == 3 ? args[2] : nil
     respond(["apps": pids.compactMap { verify($0, window: window) }])
 default:
-    respond(["code": "bad_args", "reason": "Expected status, resolve or verify."])
+    respond(["code": "bad_args", "reason": "Expected status, installed, resolve or verify."])
 }

@@ -12,7 +12,9 @@
     "build": "./build.sh",
     "build:windows": "powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ./build.ps1",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "test:desktop": "bun ./test/desktop/accept.ts",
+    "test:background": "bun ./test/desktop/background.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.5.1",

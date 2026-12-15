@@ -2,27 +2,29 @@ import { randomUUID } from "node:crypto"
 import type {
   CuaDriverLike, MacOsPermissionStatus, WindowElement, WindowObservation, WindowStateOutput,
 } from "@trycua/cua-driver"
-import type { Target, WindowRequest } from "./desktop"
-import type { App } from "./helper"
-import { checkCancelled, DesktopError } from "./errors"
+import type { InputAction, Target, WindowRequest } from "./desktop"
+import type { App, Identity } from "./helper"
+import { inputCall, inputFailure, inputOutcome, uncertain } from "./actions"
+import { checkCancelled, DesktopError, driverError } from "./errors"
 import { dependencies } from "../package.json"
 
 const VERSION = dependencies["@trycua/cua-driver"]
 const MAX_DIMENSION = 1280
 const TREE_BYTES = 30 * 1024
+const ACTIVE_SESSION = 0 // SessionLifecycleState.Active, without eagerly importing the native binding.
 
-type Client = Pick<CuaDriverLike, "startSession" | "endSession" | "callTool" | "getWindowState" | "shutdown"> & {
+type Client = Pick<CuaDriverLike, "startSession" | "getSession" | "endSession" | "callTool" | "getWindowState" | "shutdown"> & {
   uniffiDestroy?(): void
 }
 
-type Snapshot = {
+export type Snapshot = {
   id: string
   driverId?: string
   target: Target
   started: string
   dpi?: number | null
   size?: { width: number; height: number }
-  tokens: Set<string>
+  tokens: Map<string, { role: string; password: boolean; disabled: boolean; emptyEdit: boolean; scrollable: boolean }>
   image?: { width: number; height: number; coordinateSpace: "window-image" }
 }
 
@@ -30,6 +32,10 @@ type Session = { name: string; snapshots: Map<string, Snapshot> }
 
 function windowKey(pid: number, windowId: string) {
   return `${pid}:${windowId}`
+}
+
+function resized(snapshot: Snapshot, size: App["windowSize"]) {
+  return snapshot.size && size && (snapshot.size.width !== size.width || snapshot.size.height !== size.height)
 }
 
 type ListedWindow = {
@@ -56,17 +62,10 @@ export async function loadDriver(): Promise<DesktopDriver | DesktopError> {
   }
 }
 
-function driverError(reason: string, code?: string) {
-  if (/window_target_(mismatch|not_found)/.test(code ?? "") || /window_id .*belongs to|no window with window_id/i.test(reason)) {
-    return new DesktopError("target_changed", "窗口已关闭或更换，请重新列出窗口。")
-  }
-  if (/timed? ?out/i.test(reason)) return new DesktopError("timeout", "读取窗口超时。")
-  return new DesktopError(code ?? "driver_error", reason)
-}
-
 // The generated UniFFI bindings put the actual refusal in DriverError.Tool.inner.
 function mapFailure(error: unknown): never {
-  const failure = error as { tag?: string; inner?: { message: string; errorCode?: string } }
+  const failure = error as { name?: string; tag?: string; inner?: { message: string; errorCode?: string } }
+  if (failure.name === "TimeoutError") throw new DesktopError("timeout", "Driver 调用超时。")
   if (failure.tag === "Tool" && failure.inner) throw driverError(failure.inner.message, failure.inner.errorCode)
   throw error
 }
@@ -87,7 +86,7 @@ function projectTree(state: WindowStateOutput, limit: number) {
   let truncated = Boolean(state.truncated || state.observationsTruncated || state.elementsComplete === false)
   let remaining = TREE_BYTES
   let count = 0
-  const tokens = new Set<string>()
+  const tokens: Snapshot["tokens"] = new Map()
   function text(value?: string) {
     if (!value || value.length <= 2048) return value
     truncated = true
@@ -111,7 +110,12 @@ function projectTree(state: WindowStateOutput, limit: number) {
         break
       }
       result.push(item)
-      if (item.elementToken) tokens.add(item.elementToken)
+      if (control && item.elementToken) tokens.set(item.elementToken, {
+        role: control.role, password: !!control.isPassword, disabled: control.enabled === false,
+        // Missing values can also mean the provider could not read the field.
+        emptyEdit: control.role === "Edit" && control.isPassword === false && control.value === "",
+        scrollable: control.actions?.includes("scroll") === true,
+      })
       count++
     }
     return result
@@ -173,7 +177,36 @@ export class DesktopDriver {
     }
   }
 
-  async windows(id: string, apps: App[], signal: AbortSignal) {
+  async launch(id: string, app: Identity, signal: AbortSignal) {
+    if (app.appId.startsWith("win32:aumid:"))
+      throw new DesktopError("background_unavailable", "Windows 打包应用无法保证后台冷启动，请先手动打开。")
+    if (!this.macPermissions && !app.appId.startsWith("win32:exe:"))
+      throw new DesktopError("app_unidentified", "无法核实 Windows 可执行文件。")
+    const session = await this.session(id, signal)
+    checkCancelled(signal)
+    const target = this.macPermissions
+      ? { bundle_id: app.appId }
+      : { path: app.appId.slice("win32:exe:".length), start_minimized: true }
+    const result = await this.client.callTool("launch_app", JSON.stringify({ session: session.name, ...target }), { signal })
+      .catch(mapFailure)
+    checkCancelled(signal)
+    const data = result.structuredJson ? JSON.parse(result.structuredJson) : {}
+    if (result.isError) {
+      const code = data.code || (typeof data.error === "string" ? data.error : result.errorCode)
+      if (code === "LAUNCH_CALLBACK_TIMEOUT")
+        throw new DesktopError("timeout", "macOS 启动回调超时，应用可能已启动。")
+      if (code === "LAUNCH_RESULT_MISSING" && data.launch_state?.requested)
+        throw new DesktopError("window_not_ready", "macOS 已收到启动请求，应用尚未就绪，请稍后列出窗口。")
+      if (!this.macPermissions && code === "background_unavailable" && /foreground lock/i.test(result.text))
+        throw new DesktopError(code, "Windows 未授予前台锁，未启动进程。请手动打开应用。")
+      throw driverError(result.text, code)
+    }
+    if (data.self_activation_suppressed === false)
+      throw new DesktopError("background_unavailable", "应用启动后自行切到前台，请检查已打开的窗口，不要重复启动。")
+    return Number.isInteger(data.pid) && data.pid > 0 ? data.pid as number : undefined
+  }
+
+  async windows(id: string, apps: App[], signal: AbortSignal, launch?: "started" | "reused") {
     const session = await this.session(id, signal)
     const windows = []
     for (const { appId, pid, started } of apps) {
@@ -189,8 +222,7 @@ export class DesktopDriver {
       for (const [key, snapshot] of session.snapshots) {
         if (snapshot.target.pid !== pid) continue
         const win = listed.find(win => win.window_id === snapshot.target.windowId)
-        if (!win || snapshot.started !== started || (snapshot.size &&
-          (win.bounds.width !== snapshot.size.width || win.bounds.height !== snapshot.size.height))) {
+        if (!win || snapshot.started !== started || resized(snapshot, win.bounds)) {
           session.snapshots.delete(key)
         }
       }
@@ -201,8 +233,10 @@ export class DesktopDriver {
         })
       }
     }
-    return { content: JSON.stringify(windows.length ? { windows } : {
-      code: "window_not_ready", reason: "应用暂无可用窗口。", appId: apps[0].appId, windows,
+    return { content: JSON.stringify({
+      windows, launch,
+      ...((launch || !windows.length) && { appId: apps[0].appId }),
+      ...(!windows.length && { code: "window_not_ready", reason: "应用暂无可用窗口。" }),
     }) }
   }
 
@@ -228,17 +262,21 @@ export class DesktopDriver {
       throw new DesktopError("target_changed", "Driver 返回的窗口与目标不符。")
 
     const tree = includeTree ? projectTree(state, maxElements) : undefined
-    const capture = includeScreenshot ? await windowImage(state) : undefined
+    const invalidFrame = includeScreenshot && state.screenshotFrameValid === false
+    const capture = includeScreenshot && !invalidFrame ? await windowImage(state) : undefined
     checkCancelled(signal)
-    const screenshotError = includeScreenshot && !capture ? "未取得窗口图像，请检查窗口是否已最小化及系统录屏权限。" : undefined
-    if (!tree && screenshotError) throw new DesktopError("background_unavailable", screenshotError)
+    let screenshotError: string | undefined
+    if (includeScreenshot && !capture) {
+      screenshotError = invalidFrame ? "截图与窗口几何信息不匹配，请重新观察。" : "未取得窗口图像，请检查窗口是否已最小化及系统录屏权限。"
+      if (!tree) throw new DesktopError(invalidFrame ? "coordinate_mismatch" : "background_unavailable", screenshotError)
+    }
 
     // Screenshot-only reads may reuse the Driver's tree ID. Issue a fresh observation either way.
     const snapshotId = `obs-${randomUUID()}`
     session.snapshots.set(key, {
       id: snapshotId, driverId: state.snapshotId, target, started: app.started, dpi: app.dpi,
-      size: state.windowBounds, tokens: tree?.tokens ?? new Set(),
-      image: state.screenshotFrameValid === false ? undefined : capture?.image,
+      // macOS only supplies windowBounds when a screenshot frame was captured.
+      size: state.windowBounds ?? app.windowSize ?? undefined, tokens: tree?.tokens ?? new Map(), image: capture?.image,
     })
     const text = JSON.stringify({
       target, snapshotId, treeSource: tree ? (this.macPermissions ? "AX" : "UIA") : undefined,
@@ -248,12 +286,46 @@ export class DesktopDriver {
   }
 
   snapshot(id: string, app: App, windowId: string, snapshotId: string) {
-    const latest = this.sessions.get(id)?.snapshots.get(windowKey(app.pid, windowId))
-    if (!latest || latest.id !== snapshotId || latest.target.appId !== app.appId ||
-        latest.started !== app.started || latest.dpi !== app.dpi) {
-      throw new DesktopError("stale_snapshot", "窗口快照已失效，请重新观察该窗口。")
+    const snapshots = this.sessions.get(id)?.snapshots
+    const key = windowKey(app.pid, windowId)
+    const latest = snapshots?.get(key)
+    if (latest && latest.id === snapshotId) {
+      if (latest.target.appId === app.appId && latest.started === app.started &&
+          latest.dpi === app.dpi && !resized(latest, app.windowSize)) return latest
+      snapshots?.delete(key)
     }
-    return latest
+    throw new DesktopError("stale_snapshot", "窗口快照已失效，请重新观察该窗口。")
+  }
+
+  async input(id: string, app: App, action: InputAction, signal: AbortSignal) {
+    checkCancelled(signal)
+    const { target, snapshotId } = action
+    const snapshot = this.snapshot(id, app, target.windowId, snapshotId)
+    const session = this.sessions.get(id)!
+    if (this.macPermissions && !this.macPermissions().accessibility)
+      throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少辅助功能权限。")
+    if (!app.windowSize || !snapshot.size || app.dpi == null)
+      throw new DesktopError("stale_snapshot", "无法核对窗口尺寸与 DPI，请重新观察。")
+    if (!this.macPermissions && (app.hostIntegrity == null || app.integrity == null))
+      throw new DesktopError("system_permission_missing", "无法核对宿主与目标进程的完整性级别。")
+    if (app.integrity != null && app.hostIntegrity != null && app.integrity > app.hostIntegrity)
+      throw new DesktopError("background_uipi_blocked", "目标进程完整性级别高于宿主，停止后台输入。")
+    const call = inputCall(action, snapshot, session.name, !!this.macPermissions)
+    const live = await this.client.getSession({ session: session.name }, { signal }).catch(error => {
+      if (error.inner?.errorCode === "session_not_started") this.sessions.delete(id)
+      mapFailure(error)
+    })
+    checkCancelled(signal)
+    if (live.session !== session.name || live.implicit || live.state !== ACTIVE_SESSION)
+      throw new DesktopError("stale_snapshot", "Driver 会话已失效，请重新观察。")
+    // Once sent, even an unconfirmed gesture can change the UI. A second input needs a fresh observation.
+    session.snapshots.delete(windowKey(app.pid, target.windowId))
+    const result = await this.client.callTool(call.name, call.json, { signal }).then(inputOutcome).catch(error => {
+      const code = error.inner?.errorCode || (error.name === "TimeoutError" ? "timeout" : "driver_error")
+      return { route: "unknown", ...inputFailure(error.inner?.message || "未能确认 Driver 投递结果。", code) }
+    })
+    const outcome = signal.aborted ? { ...result, ...uncertain("cancelled", "调用已中断，已发送的动作可能生效。") } : result
+    return { content: JSON.stringify({ mode: "background", target, ...outcome }) }
   }
 
   async endSession(id: string) {

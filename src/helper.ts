@@ -13,14 +13,20 @@ const binary = fileURLToPath(new URL(
 const identity = z.object({
   appId: z.string().min(1),
   name: z.string().min(1),
+  executable: z.string().optional(),
+  electron: z.boolean().optional(),
+})
+const running = identity.extend({
   pid: z.int().positive(),
   started: z.string().min(1),
-  executable: z.string().optional(),
   integrity: z.int().nullish(),
+  hostIntegrity: z.int().nullish(),
   dpi: z.number().positive().nullish(),
+  windowSize: z.object({ width: z.number().positive(), height: z.number().positive() }).nullish(),
 })
 
-export type App = z.infer<typeof identity>
+export type Identity = z.infer<typeof identity>
+export type App = z.infer<typeof running>
 
 const SENSITIVE_BUNDLES = new Set([
   "com.1password.1password",
@@ -49,7 +55,7 @@ const SENSITIVE_EXECUTABLES = new Set([
   "systemsettings.exe", "useraccountcontrolsettings.exe", "control.exe",
 ])
 
-export function isSensitive(app: App) {
+export function isSensitive(app: Identity) {
   const id = app.appId.toLowerCase()
   if (SENSITIVE_BUNDLES.has(id)) return true
   if (id.startsWith("win32:exe:")) return SENSITIVE_EXECUTABLES.has(win32.basename(id))
@@ -60,7 +66,7 @@ export function isSensitive(app: App) {
     || /1password|bitwarden|lastpass|dashlane|keeperpassword|keepass|enpass|nordpass|protonpass/.test(aumid)
 }
 
-async function run(args: string[], signal: AbortSignal): Promise<App[]> {
+async function run(args: string[], signal: AbortSignal): Promise<unknown> {
   checkCancelled(signal)
   let stdout: string
   try {
@@ -73,18 +79,22 @@ async function run(args: string[], signal: AbortSignal): Promise<App[]> {
   }
   const result = JSON.parse(stdout)
   if (result.code) throw new DesktopError(result.code, result.reason)
-  return z.array(identity).parse(result.apps)
+  return result.apps
 }
 
 export const helper = {
-  resolve(query: string, signal: AbortSignal) {
-    return run(["resolve", query], signal)
+  async installed(query: string, signal: AbortSignal) {
+    return z.array(identity).parse(await run(["installed", query], signal))
+  },
+
+  async resolve(query: string, signal: AbortSignal) {
+    return z.array(running).parse(await run(["resolve", query], signal))
   },
 
   async verify(apps: App[], windowId: string | undefined, signal: AbortSignal) {
     const args = ["verify", apps.map(app => app.pid).join(",")]
     if (windowId) args.push(windowId)
-    const current = await run(args, signal)
+    const current = z.array(running).parse(await run(args, signal))
     const verified = current.filter(app => apps.some(
       before => before.pid === app.pid && before.appId === app.appId && before.started === app.started,
     ))

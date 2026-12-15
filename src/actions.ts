@@ -1,0 +1,141 @@
+import type { ActionResult, ToolResult } from "@trycua/cua-driver"
+import type { InputAction } from "./desktop"
+import type { Snapshot } from "./driver"
+import { DesktopError, driverError } from "./errors"
+
+function unavailable(reason: string): never {
+  throw new DesktopError("background_unavailable", reason)
+}
+
+function keys(combo: string, mac: boolean) {
+  const parts = combo.toLowerCase().split("+").map(part => part.trim())
+  const key = parts.pop()!
+  const modifiers = mac ? ["cmd", "ctrl", "shift", "option"] : ["ctrl", "shift", "alt", "win"]
+  if (parts.some(part => !modifiers.includes(part)) || new Set(parts).size !== parts.length ||
+      !/^(?:[a-z0-9]|return|tab|escape|up|down|left|right|space|delete|home|end|pageup|pagedown|f[1-9]|f1[0-2])$/.test(key)) {
+    throw new DesktopError("invalid_arguments", `无效的组合键，当前平台修饰键为 ${modifiers.join("、")}。`)
+  }
+  return parts.length ? { name: "hotkey", keys: [...parts, key] } as const : { name: "press_key", key } as const
+}
+
+function point(snapshot: Snapshot, x: number, y: number) {
+  const image = snapshot.image
+  if (!image || x < 0 || y < 0 || x >= image.width || y >= image.height)
+    throw new DesktopError("coordinate_mismatch", "坐标必须在该快照实际返回的窗口截图内。")
+  return { x, y }
+}
+
+// Only these literal SDK calls can reach the native binding. Never copy arbitrary input fields.
+function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
+  const token = "elementToken" in action ? action.elementToken : undefined
+  const control = token ? snapshot.tokens.get(token) : undefined
+  if (token && !control) throw new DesktopError("stale_snapshot", "该令牌不在本次返回的控件中，请重新观察。")
+  if (control?.disabled || control?.password) unavailable("不能向已禁用的控件或密码框投递此动作。")
+  const location = "x" in action && action.x !== undefined
+    ? point(snapshot, action.x, action.y!)
+    : { element_token: token }
+
+  switch (action.tool) {
+    case "click":
+      if (!mac && action.button === "middle")
+        unavailable("Windows Driver 0.76.2 可能把中键点击转成 UIA 的普通按钮动作。")
+      if (token && ((action.button && action.button !== "left") || (action.count ?? 1) !== 1))
+        unavailable("控件动作只支持一次左键点击，其他点击需使用窗口截图。")
+      return { name: "click", ...location, button: action.button, count: action.count } as const
+    case "set_value":
+      return { name: "set_value", element_token: action.elementToken, value: action.value } as const
+    case "type":
+      // macOS focus_by_pixel can proceed in background even when focus was not confirmed.
+      if (!control) throw new DesktopError("target_focus_unconfirmed", "未能核实编辑焦点，请指定编辑控件令牌。")
+      if (!mac && !control.emptyEdit)
+        throw new DesktopError("target_focus_unconfirmed", "无法确认 UIA 插入点或字段为空，已停止输入。")
+      if (mac && !["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role))
+        throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的文本控件。")
+      return { name: "type_text", element_token: token, text: action.text, literal: true } as const
+    case "key":
+      if (!token) throw new DesktopError("target_focus_unconfirmed", "未能核实按键焦点，请指定窗口内的控件令牌。")
+      return { ...keys(action.combo, mac), element_token: token }
+    case "scroll":
+      // 0.76.2 uses ScrollAmount_Large* even for by=line, and refuses background x/y on Windows.
+      if (!mac && (!control?.scrollable || action.by !== "page"))
+        unavailable("Windows 后台只支持对可滚动的 UIA 控件按页滚动。")
+      return { name: "scroll", ...location, direction: action.direction, amount: action.amount, by: action.by } as const
+    case "drag":
+      point(snapshot, action.fromX, action.fromY)
+      point(snapshot, action.toX, action.toY)
+      if (!mac) unavailable("Windows Driver 0.76.2 在取消后仍继续发送拖拽事件，暂不支持。")
+      return {
+        name: "drag", from_x: action.fromX, from_y: action.fromY, to_x: action.toX, to_y: action.toY,
+        duration_ms: action.durationMs, button: action.button, steps: 6,
+      } as const
+  }
+}
+
+export function inputCall(action: InputAction, snapshot: Snapshot, session: string, mac: boolean) {
+  const { name, ...args } = parameters(action, snapshot, mac)
+  // Bun 1.3 / Node 22 support rawJSON. windowId has already passed the decimal u64 schema.
+  const { rawJSON } = JSON as JSON & { rawJSON(text: string): unknown }
+  const window = { pid: snapshot.target.pid, window_id: rawJSON(snapshot.target.windowId) }
+  const address = name === "set_value" ? window : { target: { kind: "window", ...window } }
+  const delivery = mac && name === "set_value" ? {} : { delivery_mode: "background" }
+  return { name, json: JSON.stringify({ session, ...address, ...delivery, ...args }) }
+}
+
+const observe = "请先重新观察该窗口，核实实际效果，不要自动重放。"
+
+// 0.76.2 UniFFI enum ordinals. Keep the native package lazy so a missing binding
+// still goes through loadDriver's driver_unavailable path.
+function typedAction(action: ActionResult) {
+  const { delivery, committed } = action
+  return {
+    effect: ["confirmed", "partial", "unverifiable", "suspected_noop", "refused"][action.effect],
+    route: ["accessibility", "synthetic_events", "global_input", "system_api", "dom", "trusted_input"][action.route],
+    evidence: action.evidence?.map(({ kind, detail }) => ({ kind: ["value_readback", "window_change"][kind], detail })),
+    committed: committed === undefined ? undefined : ["committed", "not_committed", "unproven"][committed],
+    delivery: delivery && {
+      mode: ["background", "foreground", "not_applicable", "unknown"][delivery.mode], delivered_count: delivery.deliveredCount,
+    },
+    error: action.error,
+  }
+}
+
+export function uncertain(code: string, reason: string) {
+  return { code, reason, effect: "unverifiable", next: observe }
+}
+
+export function inputFailure(message: string, raw?: string, reported?: string) {
+  const { code, message: reason } = driverError(message.split(/\n| Retry /)[0].slice(0, 400), raw)
+  if (code === "timeout") return uncertain(code, "投递超时，实际效果未知。")
+  if (code === "write_not_applied") return uncertain(code, "控件回读与请求值不符，原值可能已被部分替换。")
+  // A background_unavailable error can follow a gesture that already sent input.
+  if (reported === "refused" || (!reported && [
+    "stale_snapshot", "target_changed", "target_focus_unconfirmed", "permission_denied",
+    "background_unavailable", "background_occluded", "background_uipi_blocked",
+  ].includes(code))) {
+    return { code, reason, effect: "refused", next: code === "stale_snapshot" ? observe : undefined }
+  }
+  return uncertain(code, reason)
+}
+
+export function inputOutcome(result: ToolResult) {
+  // Structured refusals often lack ToolResult.action. Do not forward SDK replay suggestions.
+  const wire = result.structuredJson ? JSON.parse(result.structuredJson) : {}
+  const data = result.action && !wire.effect ? { ...typedAction(result.action), ...wire } : wire
+  const { effect, route = data.path ?? "unknown", evidence, delivery, committed } = data
+  const report = {
+    route, evidence, delivery, committed,
+    driverEffect: ["confirmed", "unverifiable", "refused"].includes(effect) ? undefined : effect,
+    userDisturbance: data.user_disturbance,
+  }
+  if (result.isError || effect === "refused" || data.status === "refused") {
+    const code = data.refusal?.code || data.error?.code || data.code || result.errorCode
+    const reason = data.refusal?.message || data.reason || result.text
+    return { ...report, ...inputFailure(reason, code, effect ?? data.status) }
+  }
+  const confirmed = effect === "confirmed" && evidence?.some(
+    ({ kind }: { kind: string }) => kind === "value_readback" || kind === "window_change",
+  )
+  return {
+    ...report, effect: confirmed ? "confirmed" : "unverifiable", next: confirmed ? undefined : observe,
+  }
+}

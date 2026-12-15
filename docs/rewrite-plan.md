@@ -1,6 +1,6 @@
 # OpenCode Computer Use 重写方案：后台优先的 macOS 与 Windows 桌面操作
 
-**状态：P0 + P1 已进入验收，破坏性重写。** 当前只注册 `desktop_windows` 和 `desktop_window_state`。macOS 和 Windows 使用同一套工具，Cua Driver 是唯一的桌面操作引擎。重写时直接移除旧版实现和接口，不提供兼容层、版本切换或备用引擎。
+**状态：P0 + P1 真机验收中，P2 仅在独立测试窗口开发。** 当前只注册 `desktop_windows` 和 `desktop_window_state`。macOS 和 Windows 使用同一套工具，Cua Driver 是唯一的桌面操作引擎。重写时直接移除旧版实现和接口，不提供兼容层、版本切换或备用引擎。
 
 ## 1. 用户体验与核心决策
 
@@ -21,12 +21,24 @@
 - **macOS 实测。** [Swift 后台实验](./background-computer-use.md)能完成计算器操作，但 Electron 拖拽的移动事件为 `buttons=0`。[Driver 对照实验](./cua-driver-macos.md)在同一画布上通过 Electron 主进程和 CDP 收到 6 次 `buttons=1` 的移动。该路径要求应用允许 Node Inspector，涉及在目标主进程执行脚本。普通列表滚动成功，Canvas 滚轮被拒绝。
 - **Windows x64 实测（2026-12-15）。** 在独立临时目录加载 `@trycua/cua-driver@0.76.2` 和同版本的 [`@trycua/cua-driver-win32-x64-msvc`](https://registry.npmjs.org/@trycua%2Fcua-driver-win32-x64-msvc/0.76.2)。Bun 1.3.11 和 Node 22.23.5 均报告 `Embedded`，具名会话从 `active:true` 变为 `false`，`listHostSessionsJson()` 显示剩余会话为 0，随后 `shutdown()` 和 `uniffiDestroy()` 正常完成。Bun 的 `listToolsJson()` 确认 `click`、`drag`、`type_text`、`press_key`、`hotkey`、`scroll` 均声明两种 `delivery_mode`。本次只验证加载、接口和生命周期，未读取实际窗口或投递输入。
 - **P0 + P1 Windows 11 x64 服务实测（2026-12-15）。** 用本机 OpenCode 2.5.1 独立服务、本地模拟的模型响应和 WinForms 双窗口验证 Code Mode。按 PID 列出两窗，选取 B 窗后读到 `Action-B` 和 1280 × 229 的窗口图；重载后可再次读取。拒绝授权时未调用 Driver 读取窗口。读取中断时 SDK 收到取消信号，结束会话后 `listHostSessionsJson()` 的 `count` 为 0；卸载时先 `shutdown()` 再释放绑定。
-- **P1 身份核对。** 在独立 Bun 进程中运行插件，两个不同路径下的同名 Windows 测试程序返回两个 `appId` 候选，未询问授权或返回标题。分别按 `appId` 列出了各自的两个窗口，交换 HWND 后均返回 `target_changed`。macOS 服务、Windows 打包应用、混合 DPI 和副屏仍待真机验收。
+- **P1 身份核对。** 在独立 Bun 进程中运行插件，两个不同路径下的同名 Windows 测试程序返回两个 `appId` 候选，未询问授权或返回标题。分别按 `appId` 列出了各自的两个窗口，交换 HWND 后均返回 `target_changed`。本机 `MicrosoftWindows.Client.CBS` 包的 `CortanaUI` 和 `InputApp` 分别按具体 AUMID 匹配本地化名称、PID 和授权资源，交叉复核被拒绝；该项只核对身份，未读取两个系统应用的窗口内容。
 - **上游契约。** [投递规则](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/cua-driver-core/src/delivery.rs#L16-L76)区分省略模式、严格后台和显式前台。[macOS](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/tools/get_desktop_state.rs#L42-L55) 与 [Windows](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/get_desktop_state.rs#L41-L53) 的整屏截图都限主屏。这不限制按窗口选择副屏上的应用。
 - **上游测试。** [平台动作记录](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/docs/action-support.md)中的 Windows 用例包含预期拒绝。WPF、WinUI 3 的部分控件可后台操作；Electron 后台输入、滚动和被遮挡的拖拽可能被拒绝。不能把 macOS 的 Electron 结果外推到 Windows。
 - [蓝光实验](./activity-glow.md)：OpenCode 2.5.1 的工具 Hook 能识别 Code Mode 内部调用。进度说明的首帧已验证，最终回复首帧和不同传输方式仍需验证。
 
 **两端都要在真实 OpenCode 服务中验收。** 独立运行时能加载 SDK、系统前台 PID 不变、Driver 报告已投递，分别不足以证明插件能加载、用户打字不丢键、业务操作已完成。前台投递和执行中取消也需分别实测。
+
+### 可复现验收与 P2 限制（2026-12-15）
+
+- [只读服务验收](../test/desktop/accept.ts)：本机 Windows 11 单屏 96 DPI，`bun run test:desktop` 从模型收到的实际图片核对中心色、尺寸和窗口控件。A 为绿色 `384×220`，B 为蓝色 `1279×201`，重载后再读 A。macOS 服务、Retina、Windows 混合 DPI 及副屏仍需真机运行。
+- [内部后台动作验收](../test/desktop/background.ts)：`bun run test:background` 依次复用独立的 [WinForms](../test/desktop/WindowPair.cs) 和 [WPF](../test/desktop/WpfPair.cs) 双窗口实例。两组都按标签定位 B 窗按钮，点击回调只触发一次，中文赋值经 UIA 和应用回读一致。A 窗状态未变，测试窗口未收到激活事件。真实用户并行输入、计算器、WinUI 3、Windows Electron 与 [macOS AppKit](../test/desktop/WindowPair.swift) 尚待验收。
+- **窗口与控件：** WinForms 依次读取 B、A 两张不同尺寸的图像后，使用 B 的像素坐标再次点击 B 按钮；缩小 B 窗后，旧快照返回 `stale_snapshot`。指定编辑框收到一次左方向键，`ctrl+a` 被 Driver 拒绝。WPF 滑块由 10 变为 76；Driver 对 WPF 文本和滑块赋值都返回 `unverifiable`，实际效果由应用回读证实。
+- **中键：** 在 Windows 上直接向 WinForms 按钮发送一次像素中键点击，Driver 走 [UIA Invoke](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs#L1393-L1406)，触发了普通按钮回调。内部入口在投递前拒绝 Windows 后台中键点击。
+- **启动：** `App Paths` 也包含新版记事本和画图等打包应用的 `WindowsApps` 路径，不能按经典应用启动。按本地化名称识别的未运行计算器返回 `background_unavailable`。另用临时测试程序注入安装记录，实测 `start_minimized:true` 未获前台锁时返回该错误，进程数为 0；成功冷启动仍待验收。
+- **插入与按键：** 0.76.2 的 [UIA 树](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs#L207-L214)省略空值。实测 `verify_state` 对空编辑框的 `value_equals:""` 返回 `unknown`。未明确报告空值或无法确认插入点时返回 `target_focus_unconfirmed`，不会改为赋值。macOS 的[后台像素聚焦](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs#L1033-L1046)在未确认焦点时也可能继续。当前内部插入和按键均要求控件令牌。
+- **部分写入：** WinForms 编辑框收到 33,000 个字符的赋值请求，实际只保留 32,767 个。Driver 返回 `write_not_applied`，插件标记为 `unverifiable` 并要求回读。错误码本身不能证明原值仍在。此项验证的是长度上限，长文本中断仍待验证。
+- **滚动：** Windows [UIA 路径](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/uia/scroll.rs#L167-L181)使用 `ScrollAmount_Large*`。直接传 `by:"line",amount:1` 时首行索引从 0 变为 6。内部入口仅接受可滚动控件的 `by:"page"`；按行或后台像素滚动返回 `background_unavailable`。
+- **拖拽取消：** 在临时 WinForms 窗口上直接调用 0.76.2 的 `drag`，800 ms、20 步。第 7 次移动后中断，Promise 立即抛出 `AbortError`，但窗口仍收到其余 13 次移动及松开事件。因此 Windows 后台拖拽在投递前拒绝。macOS 仅做参数映射测试，仍需单独验证取消。
 
 ## 3. 架构与职责
 
@@ -47,7 +59,7 @@ OpenCode / Code Mode → desktop_* 工具
 |---|---|
 | `index.ts` | 通过 `Plugin.define` 注册 `desktop` 命名空间和 Code Mode 工具；管理加载、卸载、会话事件及动作队列 |
 | `src/desktop.ts` | 工具契约、应用与前台授权、目标复核、动作排队和结果判断 |
-| `src/driver.ts` | SDK 加载、会话、观察、快照、前后台输入、坐标换算及返回值映射。集中处理固定版本的 SDK 差异 |
+| `src/driver.ts`、`src/actions.ts` | SDK 加载、会话、观察、快照、输入参数与返回值映射。集中处理固定版本的 SDK 差异 |
 | `src/helper.ts` | 按平台调用本地身份核对、权限检查和浮层命令 |
 | `src/activity.ts` | 维护每个会话的桌面阶段、执行中调用和蓝光模式，驱动当前平台的浮层 |
 | `helper/main.swift` | macOS 应用身份识别、系统权限检查、前台窗口核对和光晕浮层 |
@@ -129,7 +141,7 @@ desktop_launch(app="com.apple.calculator")           → macOS 后台启动或�
 desktop_windows(app="com.apple.calculator")          → 选择实际计算器窗口
 desktop_window_state(target)                         → 读取按钮和初始显示值
 desktop_click(target, snapshotId, elementToken)       → 按下当前快照中的“1”
-… 按最新可用快照继续输入 2、3、+、4、5、6、=
+… 每次重新观察取得新快照，再依次按 2、3、+、4、5、6、=
 desktop_window_state(target, includeScreenshot=true) → 核对显示值和截图为 579
 ```
 
@@ -190,6 +202,8 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 ## 6. 返回契约与失败处理
 
 动作返回 `mode`、`target`、`effect`、`route`，按需附 `evidence`、`committed`、`code`、`reason` 和 `next`。类型化 `click()` 直接返回 `ActionResult`，拒绝时抛出 `DriverError.Tool`；`callTool()` 返回的 `ToolResult` 则需检查 `isError` 和结构化结果。映射时保留判断所需的字段，不重复打印整个 SDK 响应或截图 Base64。
+
+内部 P2 在将输入交给 SDK 时消耗该窗口的快照。即使返回拒绝，也要重新观察才能发起下一次输入。若 Driver 报告 `partial`、`suspected_noop` 等效果，保留在 `driverEffect`，对外按 `unverifiable` 处理；`background_unavailable` 伴随已投递的证据时同样要求先回读。
 
 | 情况 | 结果或错误码 | 后续行为 |
 |---|---|---|
@@ -258,4 +272,4 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 | 单一执行引擎 | 两端各注册第 4 节的 10 个工具，无别名或版本开关。平台 helper 不含截图、读树或输入命令。移除 Driver 依赖后，任何桌面调用均无法执行 |
 | 参数约束 | 缺少目标或快照的输入、数字显示器序号和 `dx,dy` 滚动均在投递前拒绝，不推断当前焦点或自动换算 |
 
-**首个可交付里程碑是 P0 + P1。** 先让真实 OpenCode 插件在两端稳定获得目标窗口、控件树和截图，再接入改变应用状态的工具。窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮留待基础版本验收后评估。
+**首个可交付里程碑是 P0 + P1。** P2 可在独立测试程序内并行开发。先让真实 OpenCode 插件在两端稳定获得目标窗口、控件树和截图，再注册改变应用状态的工具。窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮留待基础版本验收后评估。
