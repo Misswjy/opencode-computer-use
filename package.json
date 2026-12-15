@@ -1,0 +1,17 @@
+{
+  "name": "opencode-computer-use",
+  "private": true,
+  "version": "0.1.0",
+  "description": "macOS computer-use plugin for OpenCode: screenshot, accessibility tree, mouse, keyboard and screen-edge glow indicator.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "build": "./build.sh"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  }
+}
