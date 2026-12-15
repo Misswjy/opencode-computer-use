@@ -14,22 +14,89 @@ const SHOT_PATH = path.join(SHOT_DIR, "screenshot.jpg")
 
 type HelperResult = Record<string, unknown> & { ok: boolean; error?: string; code?: string }
 
+type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
+type PermissionInput = Parameters<PluginContext["permission"]["assert"]>[0]
+type ToolCallContext = {
+  readonly signal: AbortSignal
+  readonly sessionID: PermissionInput["sessionID"]
+  readonly agent: PermissionInput["agent"]
+  readonly messageID: string
+  readonly id: string
+}
+
+type TargetApp = { name: string; bundleId: string; pid: number }
+
 const ACTIVE_ACTIONS = new Set(["click", "drag", "type", "key", "scroll"])
 
-async function runHelper(args: string[]): Promise<HelperResult> {
+// Sensitive applications are denied before any permission prompt. Bundle IDs are compared case-insensitively.
+const SENSITIVE_BUNDLES = new Set(
+  [
+    // Password managers and credential stores
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.agilebits.onepassword4",
+    "com.bitwarden.desktop",
+    "com.lastpass.LastPass",
+    "com.dashlane.Dashlane",
+    "com.callpod.keeper",
+    "org.keepassxc.keepassxc",
+    "in.sinew.Enpass-Desktop",
+    "com.nordpass.NordPass",
+    "ch.protonpass.app",
+    // Apple credential / system security surfaces
+    "com.apple.Passwords",
+    "com.apple.keychainaccess",
+    "com.apple.systempreferences",
+    "com.apple.Wallet",
+    "com.apple.SecurityAgent",
+  ].map((id) => id.toLowerCase()),
+)
+
+async function releaseStuckInputs() {
+  // The helper also cleans up on SIGTERM; this covers SIGKILL, crashes and timeouts.
+  try {
+    await execFileAsync(HELPER, ["release-all"], { timeout: 2_000, maxBuffer: 64 * 1024 })
+  } catch {
+    // Best-effort cleanup must never hide the original error.
+  }
+}
+
+async function runHelper(args: string[], signal?: AbortSignal): Promise<HelperResult> {
+  if (signal?.aborted) return { ok: false, code: "cancelled", error: "desktop action cancelled" }
   if (ACTIVE_ACTIONS.has(args[0] ?? "")) {
     // Show/pulse the screen-edge glow indicator while any desktop action is happening.
     try {
-      await execFileAsync(HELPER, ["overlay", "--show", "--ttl", "3000"], { timeout: 3_000 })
+      await execFileAsync(HELPER, ["overlay", "--show", "--ttl", "3000"], { timeout: 3_000, signal })
     } catch {
       // Indicator failure must never block the actual action.
     }
   }
+  if (signal?.aborted) return { ok: false, code: "cancelled", error: "desktop action cancelled" }
   try {
-    const { stdout } = await execFileAsync(HELPER, args, { timeout: 20_000, maxBuffer: 8 * 1024 * 1024 })
+    const { stdout } = await execFileAsync(HELPER, args, {
+      timeout: 20_000,
+      maxBuffer: 8 * 1024 * 1024,
+      signal,
+    })
     return JSON.parse(stdout.trim()) as HelperResult
   } catch (error) {
-    const e = error as { stdout?: string; stderr?: string; message?: string }
+    const e = error as {
+      name?: string
+      code?: string | number
+      killed?: boolean
+      signal?: string | null
+      stdout?: string
+      stderr?: string
+      message?: string
+    }
+    if (signal?.aborted || e.name === "AbortError" || e.code === "ABORT_ERR") {
+      if (ACTIVE_ACTIONS.has(args[0] ?? "")) await releaseStuckInputs()
+      return { ok: false, code: "cancelled", error: "desktop action cancelled" }
+    }
+    if (ACTIVE_ACTIONS.has(args[0] ?? "") && (e.killed || e.signal)) await releaseStuckInputs()
+    if (e.killed) {
+      return { ok: false, code: "timeout", error: "desktop action timed out" }
+    }
     const raw = (e.stdout ?? "").trim()
     if (raw) {
       try {
@@ -39,8 +106,65 @@ async function runHelper(args: string[]): Promise<HelperResult> {
         // fall through
       }
     }
-    return { ok: false, code: "helper_failed", error: e.stderr?.trim() || e.message || "helper failed" }
+    return {
+      ok: false,
+      code: "helper_failed",
+      error: e.stderr?.trim() || e.message || "helper failed",
+    }
   }
+}
+
+async function resolveTargetApp(query: string | undefined, signal: AbortSignal): Promise<TargetApp> {
+  const args = ["app-info"]
+  if (query) args.push("--app", query)
+  const result = await runHelper(args, signal)
+  if (!result.ok) fail(result)
+  const name = typeof result.name === "string" ? result.name : ""
+  const bundleId = typeof result.bundleId === "string" ? result.bundleId : ""
+  const pid = Number(result.pid ?? 0)
+  if (!bundleId) {
+    fail({
+      ok: false,
+      code: "app_unidentified",
+      error: `Cannot determine bundle identifier for application "${name || query || "unknown"}"`,
+    })
+  }
+  return { name, bundleId, pid }
+}
+
+async function authorizeApp(
+  ctx: PluginContext,
+  toolCtx: ToolCallContext,
+  tool: string,
+  app: TargetApp,
+): Promise<void> {
+  if (SENSITIVE_BUNDLES.has(app.bundleId.toLowerCase())) {
+    fail({
+      ok: false,
+      code: "sensitive_app",
+      error: `Access to sensitive application "${app.name}" (${app.bundleId}) is denied by default.`,
+    })
+  }
+  await ctx.permission.assert({
+    sessionID: toolCtx.sessionID,
+    agent: toolCtx.agent,
+    action: "desktop",
+    resources: [app.bundleId],
+    save: [app.bundleId],
+    metadata: { app: app.name, bundleId: app.bundleId, pid: app.pid, tool },
+    source: { type: "tool", messageID: toolCtx.messageID, id: toolCtx.id },
+  })
+}
+
+async function prepareApp(
+  ctx: PluginContext,
+  toolCtx: ToolCallContext,
+  tool: string,
+  query?: string,
+): Promise<TargetApp> {
+  const app = await resolveTargetApp(query, toolCtx.signal)
+  await authorizeApp(ctx, toolCtx, tool, app)
+  return app
 }
 
 function fail(result: HelperResult): never {
@@ -69,12 +193,13 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { display } = input as { display?: number }
+          const target = await prepareApp(ctx, toolCtx, "desktop_screenshot")
           await mkdir(SHOT_DIR, { recursive: true })
-          const args = ["screenshot", "--out", SHOT_PATH, "--quality", "0.72"]
+          const args = ["screenshot", "--out", SHOT_PATH, "--quality", "0.72", "--expect-bundle", target.bundleId]
           if (display !== undefined) args.push("--display", String(display))
-          const result = await runHelper(args)
+          const result = await runHelper(args, toolCtx.signal)
           if (!result.ok) fail(result)
           const bytes = await readFile(SHOT_PATH)
           const meta = {
@@ -116,19 +241,19 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { app, depth, maxNodes, all } = input as {
             app?: string
             depth?: number
             maxNodes?: number
             all?: boolean
           }
-          const args = ["ax-tree"]
-          if (app) args.push("--app", app)
+          const target = await prepareApp(ctx, toolCtx, "desktop_ax_tree", app)
+          const args = ["ax-tree", "--app", String(target.pid), "--expect-bundle", target.bundleId]
           if (depth !== undefined) args.push("--depth", String(depth))
           if (maxNodes !== undefined) args.push("--max-nodes", String(maxNodes))
           if (all) args.push("--all")
-          const result = await runHelper(args)
+          const result = await runHelper(args, toolCtx.signal)
           if (!result.ok) fail(result)
           return { content: String(result.text ?? "") }
         },
@@ -159,7 +284,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { fromX, fromY, toX, toY, display, durationMs, button, modifiers } = input as {
             fromX: number
             fromY: number
@@ -170,18 +295,20 @@ export default Plugin.define({
             button?: string
             modifiers?: string[]
           }
+          const target = await prepareApp(ctx, toolCtx, "desktop_drag")
           const args = [
             "drag",
             "--from-x", String(fromX),
             "--from-y", String(fromY),
             "--to-x", String(toX),
             "--to-y", String(toY),
+            "--expect-bundle", target.bundleId,
           ]
           if (display !== undefined) args.push("--display", String(display))
           if (durationMs !== undefined) args.push("--duration", String(durationMs))
           if (button) args.push("--button", button)
           if (modifiers && modifiers.length > 0) args.push("--mods", modifiers.join(","))
-          const result = await runHelper(args)
+          const result = await runHelper(args, toolCtx.signal)
           if (!result.ok) fail(result)
           return {
             content: JSON.stringify({
@@ -220,7 +347,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { x, y, display, button, count, modifiers } = input as {
             x: number
             y: number
@@ -229,12 +356,13 @@ export default Plugin.define({
             count?: number
             modifiers?: string[]
           }
-          const args = ["click", "--x", String(x), "--y", String(y)]
+          const target = await prepareApp(ctx, toolCtx, "desktop_click")
+          const args = ["click", "--x", String(x), "--y", String(y), "--expect-bundle", target.bundleId]
           if (display !== undefined) args.push("--display", String(display))
           if (button) args.push("--button", button)
           if (count) args.push("--count", String(count))
           if (modifiers && modifiers.length > 0) args.push("--mods", modifiers.join(","))
-          const result = await runHelper(args)
+          const result = await runHelper(args, toolCtx.signal)
           if (!result.ok) fail(result)
           return {
             content: JSON.stringify({
@@ -262,9 +390,10 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { text } = input as { text: string }
-          const result = await runHelper(["type", "--text", text])
+          const target = await prepareApp(ctx, toolCtx, "desktop_type")
+          const result = await runHelper(["type", "--text", text, "--expect-bundle", target.bundleId], toolCtx.signal)
           if (!result.ok) fail(result)
           return { content: JSON.stringify({ ok: true, typed: result.typed }) }
         },
@@ -284,9 +413,10 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { combo } = input as { combo: string }
-          const result = await runHelper(["key", "--combo", combo])
+          const target = await prepareApp(ctx, toolCtx, "desktop_key")
+          const result = await runHelper(["key", "--combo", combo, "--expect-bundle", target.bundleId], toolCtx.signal)
           if (!result.ok) fail(result)
           return { content: JSON.stringify({ ok: true, combo: result.combo }) }
         },
@@ -308,7 +438,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         options: { namespace: "desktop", codemode: true },
-        execute: async (input) => {
+        execute: async (input, toolCtx) => {
           const { dy, dx, x, y, display } = input as {
             dy?: number
             dx?: number
@@ -316,10 +446,11 @@ export default Plugin.define({
             y?: number
             display?: number
           }
-          const args = ["scroll", "--dy", String(dy ?? 0), "--dx", String(dx ?? 0)]
+          const target = await prepareApp(ctx, toolCtx, "desktop_scroll")
+          const args = ["scroll", "--dy", String(dy ?? 0), "--dx", String(dx ?? 0), "--expect-bundle", target.bundleId]
           if (x !== undefined && y !== undefined) args.push("--x", String(x), "--y", String(y))
           if (display !== undefined) args.push("--display", String(display))
-          const result = await runHelper(args)
+          const result = await runHelper(args, toolCtx.signal)
           if (!result.ok) fail(result)
           return { content: JSON.stringify({ ok: true, dx: result.dx, dy: result.dy }) }
         },

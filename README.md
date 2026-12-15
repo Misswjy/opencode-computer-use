@@ -20,6 +20,8 @@
 
 附加能力：
 
+- **应用级授权**：任何 `desktop_*` 操作前，按目标 App 的 Bundle ID 通过 `ctx.permission.assert` 向用户请求授权；helper 执行前用 `--expect-bundle` 二次校验前台/目标应用，防止授权后应用被切换；密码管理器、Keychain Access、系统设置、Wallet 等敏感 App 默认拒绝
+- **紧急停止与残留清理**：OpenCode 停止工具调用时会把 AbortSignal 传给 helper 子进程；helper 收到 SIGTERM/SIGINT 会释放已按下的鼠标按键和修饰键，插件在异常结束/超时后还会 best-effort 执行 `release-all` 兜底
 - **屏幕边缘呼吸光晕**：每次主动操作时，所有显示器四周出现从边缘向内衰减的微蓝色渐变光晕，带呼吸脉动，动作结束约 3 秒后淡出；独立透明浮层，不拦截鼠标、不抢焦点
 - **多显示器支持**：截图按逻辑点 1:1 输出，Retina 自动缩放；副屏使用 `display` + 截图内坐标即可
 - **AX 树定位**：返回元素中心全局坐标，可直接传给 `click` / `drag`
@@ -62,6 +64,26 @@ helper 提供检查和触发授权的命令：
 
 如果重新编译 helper 后系统重新弹权限，重新授权即可。
 
+## 应用级授权
+
+每次 `desktop_*` 操作前，插件会解析目标 App 的 Bundle ID（截图、鼠标、键盘、滚动取当前前台 App；`desktop_ax_tree` 取 `app` 参数指定的 App 或前台 App），并调用 OpenCode 权限系统请求授权：
+
+- 权限 `action` 为 `desktop`，`resource` 为 App 的 Bundle ID（如 `com.google.Chrome`）
+- 授权一次后可选择保存；也可在 OpenCode 配置的 `permissions` 中预先配置，例如：
+
+```json
+{
+  "permissions": [
+    { "action": "desktop", "resource": "*", "effect": "ask" },
+    { "action": "desktop", "resource": "com.google.Chrome", "effect": "allow" }
+  ]
+}
+```
+
+- 密码管理器（1Password、Bitwarden 等）、Apple Passwords、Keychain Access、系统设置、Wallet 等敏感 App 会在请求授权前直接拒绝（完整列表见 `index.ts` 的 `SENSITIVE_BUNDLES`）
+- 授权通过后，helper 会再以 `--expect-bundle` 校验当前前台/目标应用是否与授权时一致；**如果授权弹窗或用户操作把前台应用切走了，请切回目标 App 后重试**，helper 会返回 `bundle_mismatch` 而不会操作错误的应用
+- 停止当前工具调用（OpenCode 的停止/中断操作）会终止正在执行的 helper，并清理它已按下的鼠标按键和修饰键
+
 ## 坐标约定
 
 - 截图会从 Retina 物理像素缩放到显示器逻辑点，因此图像像素与 `click` / `scroll` 的 x/y 1:1 对应。
@@ -73,15 +95,19 @@ helper 提供检查和触发授权的命令：
 
 ```sh
 ./bin/cua-helper status
-./bin/cua-helper screenshot --out /tmp/shot.jpg
-./bin/cua-helper ax-tree --app TextEdit
-./bin/cua-helper click --x 300 --y 200 --mods ctrl
-./bin/cua-helper drag --from-x 200 --from-y 200 --to-x 400 --to-y 300 --mods shift
-./bin/cua-helper type --text "hello 你好"
-./bin/cua-helper key --combo "cmd+shift+4"
-./bin/cua-helper scroll --dy 400 --x 300 --y 300
+./bin/cua-helper app-info        # 查看当前前台应用的 name / bundleId / pid
+./bin/cua-helper screenshot --out /tmp/shot.jpg --expect-bundle <bundleId>
+./bin/cua-helper ax-tree --app TextEdit --expect-bundle com.apple.TextEdit
+./bin/cua-helper click --x 300 --y 200 --mods ctrl --expect-bundle com.apple.TextEdit
+./bin/cua-helper drag --from-x 200 --from-y 200 --to-x 400 --to-y 300 --mods shift --expect-bundle com.apple.TextEdit
+./bin/cua-helper type --text "hello 你好" --expect-bundle com.apple.TextEdit
+./bin/cua-helper key --combo "cmd+shift+4" --expect-bundle com.apple.TextEdit
+./bin/cua-helper scroll --dy 400 --x 300 --y 300 --expect-bundle com.apple.TextEdit
+./bin/cua-helper release-all
 ./bin/cua-helper overlay --show --ttl 3000
 ```
+
+> 手动调用 helper 时，`--expect-bundle` 用于校验目标 App；不传则跳过二次校验。插件调用时始终会传。
 
 ## 项目结构
 
@@ -100,7 +126,7 @@ helper 提供检查和触发授权的命令：
 ## 已知限制
 
 - 仅支持 macOS
-- 还没有应用级授权确认、全局紧急中断热键、动作串行化等产品级安全能力；详细设计见 issue/后续迭代
+- 已完成 P0 安全基线（中断清理、逐 App 授权、敏感 App 默认拒绝）；全局紧急中断热键、动作串行化、权限向导、输入可靠性兜底等 P1 能力尚未实现
 - `desktop_type` 通过 CGEvent 注入 Unicode，极少数应用或安全输入框可能不生效
 - Electron / Chromium 类应用的 AX 树节点有限，通常需要配合截图使用
 - 辅助功能/屏幕录制权限归属于运行 OpenCode 的应用进程；更换启动方式后可能需要重新授权

@@ -30,6 +30,61 @@ func succeed(_ extra: [String: Any] = [:]) -> Never {
     exit(0)
 }
 
+// MARK: - Cancellation & held input cleanup
+
+var cancelRequested: sig_atomic_t = 0
+var heldModifierKeys: [(keyCode: CGKeyCode, flag: CGEventFlags)] = []
+var heldMouseButton: CGMouseButton?
+var heldMouseUpType: CGEventType?
+
+func installCancelHandlers() {
+    signal(SIGTERM) { _ in cancelRequested = 1 }
+    signal(SIGINT) { _ in cancelRequested = 1 }
+    signal(SIGHUP) { _ in cancelRequested = 1 }
+}
+
+func releaseHeldInputs() {
+    let source = CGEventSource(stateID: .hidSystemState)!
+    let loc = CGEvent(source: nil)?.location ?? .zero
+    if let button = heldMouseButton, let upType = heldMouseUpType {
+        if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: loc, mouseButton: button) {
+            up.flags = []
+            up.post(tap: .cghidEventTap)
+        }
+        heldMouseButton = nil
+        heldMouseUpType = nil
+        usleep(12_000)
+    }
+    var remainingFlags: CGEventFlags = []
+    for (_, flag) in heldModifierKeys { remainingFlags.insert(flag) }
+    for (keyCode, flag) in heldModifierKeys.reversed() {
+        remainingFlags.remove(flag)
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+            up.flags = remainingFlags
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(12_000)
+    }
+    heldModifierKeys.removeAll()
+}
+
+func checkCancelled() {
+    if cancelRequested != 0 {
+        releaseHeldInputs()
+        fail("desktop action cancelled", code: "cancelled")
+    }
+}
+
+func interruptibleSleep(_ micros: UInt32) {
+    var remaining = micros
+    while remaining > 0 {
+        checkCancelled()
+        let chunk = min(remaining, 10_000)
+        usleep(chunk)
+        remaining -= chunk
+    }
+}
+
 // MARK: - Arg parsing
 
 let rawArgs = Array(CommandLine.arguments.dropFirst())
@@ -49,7 +104,7 @@ func requireOpt(_ name: String) -> String {
 }
 
 guard let command = rawArgs.first else {
-    fail("usage: cua-helper <status|request-permissions|screens|screenshot|click|type|key|scroll> [options]", code: "bad_args")
+    fail("usage: cua-helper <status|app-info|release-all|request-permissions|screens|screenshot|ax-tree|click|drag|type|key|scroll|overlay> [options]", code: "bad_args")
 }
 
 // MARK: - Displays
@@ -123,6 +178,52 @@ func resolvePoint(x rawX: Double, y rawY: Double, displayIndex: Int?) -> CGPoint
     return CGPoint(x: rawX, y: rawY)
 }
 
+// MARK: - Application targeting
+
+func findRunningApplication(_ appQuery: String?) -> NSRunningApplication? {
+    let workspace = NSWorkspace.shared
+    guard let appQuery = appQuery else { return workspace.frontmostApplication }
+    let q = appQuery.lowercased()
+    let running = workspace.runningApplications.filter { $0.activationPolicy == .regular || $0.localizedName != nil }
+    return running.first { app in
+        if let pid = Int32(appQuery), app.processIdentifier == pid { return true }
+        let names = [
+            app.localizedName ?? "",
+            app.bundleIdentifier ?? "",
+            app.executableURL?.lastPathComponent ?? "",
+            app.bundleURL?.deletingPathExtension().lastPathComponent ?? "",
+        ].map { $0.lowercased() }
+        return names.contains { $0 == q || $0.contains(q) }
+    }
+}
+
+func verifyFrontmostBundle(_ expected: String?) {
+    guard let expected = expected, !expected.isEmpty else { return }
+    guard let front = NSWorkspace.shared.frontmostApplication else {
+        fail("no frontmost application to verify against \(expected)", code: "bundle_mismatch")
+    }
+    let actual = front.bundleIdentifier ?? ""
+    if actual != expected {
+        let got = actual.isEmpty ? (front.localizedName ?? "unknown") : actual
+        fail("frontmost application changed: expected \(expected), got \(got). Bring the authorized app back to the foreground and retry.", code: "bundle_mismatch")
+    }
+}
+
+func printAppInfo() -> Never {
+    let query = opt("--app")
+    guard let app = findRunningApplication(query) else {
+        if let query = query {
+            fail("no running application matches \(query)", code: "app_not_found")
+        }
+        fail("no frontmost application", code: "app_not_found")
+    }
+    succeed([
+        "name": app.localizedName ?? "",
+        "bundleId": app.bundleIdentifier ?? "",
+        "pid": Int(app.processIdentifier),
+    ])
+}
+
 // MARK: - Permissions
 
 func requireAccessibility() {
@@ -141,6 +242,7 @@ func captureScreenshot() -> Never {
     guard displayIndex >= 0 && displayIndex < displays.count else {
         fail("display index \(displayIndex) out of range", code: "bad_args")
     }
+    verifyFrontmostBundle(opt("--expect-bundle"))
     let disp = displays[displayIndex]
 
     let tmpPath = NSTemporaryDirectory() + "cua-helper-\(UUID().uuidString).png"
@@ -216,7 +318,7 @@ func moveMouse(to point: CGPoint, source: CGEventSource) {
     if let e = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
         e.post(tap: .cghidEventTap)
     }
-    usleep(15_000)
+    interruptibleSleep(15_000)
 }
 
 let modifierKeyCodesMap: [String: CGKeyCode] = [
@@ -246,29 +348,20 @@ func parseModifiers(_ raw: String?) -> ParsedModifiers {
 func pressModifierKeys(_ mods: ParsedModifiers, source: CGEventSource) {
     var currentFlags: CGEventFlags = []
     for (keyCode, flag) in mods.keys {
+        checkCancelled()
         currentFlags.insert(flag)
+        heldModifierKeys.append((keyCode, flag))
         if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) {
             down.flags = currentFlags
             down.post(tap: .cghidEventTap)
         }
-        usleep(12_000)
-    }
-}
-
-func releaseModifierKeys(_ mods: ParsedModifiers, source: CGEventSource) {
-    var remainingFlags = mods.flags
-    for (keyCode, flag) in mods.keys.reversed() {
-        remainingFlags.remove(flag)
-        if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-            up.flags = remainingFlags
-            up.post(tap: .cghidEventTap)
-        }
-        usleep(12_000)
+        interruptibleSleep(12_000)
     }
 }
 
 func clickMouse() -> Never {
     requireAccessibility()
+    checkCancelled()
     let x = Double(requireOpt("--x")) ?? 0
     let y = Double(requireOpt("--y")) ?? 0
     let displayIndex = opt("--display").flatMap { Int($0) }
@@ -276,11 +369,6 @@ func clickMouse() -> Never {
     let count = max(1, Int(opt("--count") ?? "1") ?? 1)
     let point = resolvePoint(x: x, y: y, displayIndex: displayIndex)
     let mods = parseModifiers(opt("--mods"))
-
-    let source = CGEventSource(stateID: .hidSystemState)!
-    moveMouse(to: point, source: source)
-    pressModifierKeys(mods, source: source)
-
     let downType: CGEventType
     let upType: CGEventType
     let button: CGMouseButton
@@ -295,23 +383,35 @@ func clickMouse() -> Never {
         fail("unknown button \(buttonName)", code: "bad_args")
     }
 
+    verifyFrontmostBundle(opt("--expect-bundle"))
+    let source = CGEventSource(stateID: .hidSystemState)!
+    moveMouse(to: point, source: source)
+    verifyFrontmostBundle(opt("--expect-bundle"))
+    pressModifierKeys(mods, source: source)
+
     for i in 1...count {
+        checkCancelled()
         let clickState = Int64(i)
         if let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button) {
             down.setIntegerValueField(.mouseEventClickState, value: clickState)
             down.flags = mods.flags
+            heldMouseButton = button
+            heldMouseUpType = upType
             down.post(tap: .cghidEventTap)
         }
-        usleep(25_000)
+        interruptibleSleep(25_000)
         if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
             up.setIntegerValueField(.mouseEventClickState, value: clickState)
             up.flags = mods.flags
             up.post(tap: .cghidEventTap)
         }
-        if i < count { usleep(40_000) }
+        heldMouseButton = nil
+        heldMouseUpType = nil
+        if i < count { interruptibleSleep(40_000) }
     }
-    usleep(20_000)
-    releaseModifierKeys(mods, source: source)
+    interruptibleSleep(20_000)
+    releaseHeldInputs()
+    checkCancelled()
     succeed(["x": point.x, "y": point.y, "button": buttonName, "count": count, "mods": mods.tokens])
 }
 
@@ -319,6 +419,7 @@ func clickMouse() -> Never {
 
 func dragMouse() -> Never {
     requireAccessibility()
+    checkCancelled()
     let fromX = Double(requireOpt("--from-x")) ?? 0
     let fromY = Double(requireOpt("--from-y")) ?? 0
     let toX = Double(requireOpt("--to-x")) ?? 0
@@ -331,8 +432,6 @@ func dragMouse() -> Never {
 
     let mods = parseModifiers(opt("--mods"))
     let source = CGEventSource(stateID: .hidSystemState)!
-    // Press modifier keys first so the system and target app see them held during the drag.
-    pressModifierKeys(mods, source: source)
     let downType: CGEventType
     let dragType: CGEventType
     let upType: CGEventType
@@ -348,17 +447,24 @@ func dragMouse() -> Never {
         fail("unknown button \(buttonName)", code: "bad_args")
     }
 
+    verifyFrontmostBundle(opt("--expect-bundle"))
     moveMouse(to: start, source: source)
+    verifyFrontmostBundle(opt("--expect-bundle"))
+    // Press modifier keys first so the system and target app see them held during the drag.
+    pressModifierKeys(mods, source: source)
     if let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: start, mouseButton: button) {
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         down.flags = mods.flags
+        heldMouseButton = button
+        heldMouseUpType = upType
         down.post(tap: .cghidEventTap)
     }
-    usleep(35_000)
+    interruptibleSleep(35_000)
 
     let steps = max(8, min(120, durationMs / 12))
     let stepMicros = UInt32((durationMs * 1000) / steps)
     for i in 1...steps {
+        checkCancelled()
         let t = Double(i) / Double(steps)
         let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
         if let move = CGEvent(mouseEventSource: source, mouseType: dragType, mouseCursorPosition: point, mouseButton: button) {
@@ -366,16 +472,19 @@ func dragMouse() -> Never {
             move.flags = mods.flags
             move.post(tap: .cghidEventTap)
         }
-        usleep(stepMicros)
+        interruptibleSleep(stepMicros)
     }
-    usleep(25_000)
+    interruptibleSleep(25_000)
     if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: end, mouseButton: button) {
         up.setIntegerValueField(.mouseEventClickState, value: 1)
         up.flags = mods.flags
         up.post(tap: .cghidEventTap)
     }
-    usleep(20_000)
-    releaseModifierKeys(mods, source: source)
+    heldMouseButton = nil
+    heldMouseUpType = nil
+    interruptibleSleep(20_000)
+    releaseHeldInputs()
+    checkCancelled()
     succeed([
         "from": ["x": start.x, "y": start.y],
         "to": ["x": end.x, "y": end.y],
@@ -499,29 +608,19 @@ func axTree() -> Never {
     let includeAll = flag("--all")
     let wantJSON = flag("--json")
 
-    let workspace = NSWorkspace.shared
-    var targetApp: NSRunningApplication?
-    if let appQuery = opt("--app") {
-        let q = appQuery.lowercased()
-        let running = workspace.runningApplications.filter { $0.activationPolicy == .regular || $0.localizedName != nil }
-        targetApp = running.first { app in
-            if let pid = Int32(appQuery), app.processIdentifier == pid { return true }
-            let names = [
-                app.localizedName ?? "",
-                app.bundleIdentifier ?? "",
-                app.executableURL?.lastPathComponent ?? "",
-                app.bundleURL?.deletingPathExtension().lastPathComponent ?? "",
-            ].map { $0.lowercased() }
-            return names.contains { $0 == q || $0.contains(q) }
-        }
-        if targetApp == nil {
+    let appQuery = opt("--app")
+    guard let app = findRunningApplication(appQuery) else {
+        if let appQuery = appQuery {
             fail("no running application matches \(appQuery)", code: "app_not_found")
         }
-    } else {
-        targetApp = workspace.frontmostApplication
-    }
-    guard let app = targetApp else {
         fail("no frontmost application", code: "app_not_found")
+    }
+    if let expected = opt("--expect-bundle"), !expected.isEmpty {
+        let actual = app.bundleIdentifier ?? ""
+        if actual != expected {
+            let got = actual.isEmpty ? (app.localizedName ?? "unknown") : actual
+            fail("target application bundle mismatch: expected \(expected), got \(got)", code: "bundle_mismatch")
+        }
     }
     let pid = app.processIdentifier
     let appEl = AXUIElementCreateApplication(pid)
@@ -674,16 +773,20 @@ func postKey(code: CGKeyCode, flags: CGEventFlags, source: CGEventSource, holdMi
 
 func typeText(_ text: String) -> Never {
     requireAccessibility()
+    verifyFrontmostBundle(opt("--expect-bundle"))
+    checkCancelled()
     let source = CGEventSource(stateID: .hidSystemState)!
     let lines = text.components(separatedBy: "\n")
     for (lineIndex, line) in lines.enumerated() {
         if lineIndex > 0 {
+            checkCancelled()
             postKey(code: 36, flags: [], source: source, holdMicros: 20_000)
-            usleep(25_000)
+            interruptibleSleep(25_000)
         }
         let chars = Array(line)
         var idx = 0
         while idx < chars.count {
+            checkCancelled()
             let end = min(idx + 16, chars.count)
             let chunk = String(chars[idx..<end])
             let utf16 = Array(chunk.utf16)
@@ -700,15 +803,17 @@ func typeText(_ text: String) -> Never {
                 }
                 up.post(tap: .cghidEventTap)
             }
-            usleep(8_000)
+            interruptibleSleep(8_000)
             idx = end
         }
     }
+    checkCancelled()
     succeed(["typed": text.count])
 }
 
 func pressKey() -> Never {
     requireAccessibility()
+    checkCancelled()
     let combo = opt("--combo")
     let keyArg = opt("--key")
     let modsArg = opt("--mods")
@@ -738,8 +843,10 @@ func pressKey() -> Never {
         fail("unknown key \(keyToken)", code: "bad_args")
     }
     if resolved.autoShift { flags.insert(.maskShift) }
+    verifyFrontmostBundle(opt("--expect-bundle"))
     let source = CGEventSource(stateID: .hidSystemState)!
     postKey(code: resolved.code, flags: flags, source: source)
+    checkCancelled()
     succeed(["combo": tokens.joined(separator: "+"), "keyCode": Int(resolved.code)])
 }
 
@@ -747,6 +854,8 @@ func pressKey() -> Never {
 
 func scrollWheel() -> Never {
     requireAccessibility()
+    verifyFrontmostBundle(opt("--expect-bundle"))
+    checkCancelled()
     let dx = Int(opt("--dx") ?? "0") ?? 0
     let dy = Int(opt("--dy") ?? "0") ?? 0
     let source = CGEventSource(stateID: .hidSystemState)!
@@ -754,6 +863,7 @@ func scrollWheel() -> Never {
     if let xs = opt("--x"), let ys = opt("--y"), let x = Double(xs), let y = Double(ys) {
         let displayIndex = opt("--display").flatMap { Int($0) }
         moveMouse(to: resolvePoint(x: x, y: y, displayIndex: displayIndex), source: source)
+        verifyFrontmostBundle(opt("--expect-bundle"))
     }
 
     if dx == 0 && dy == 0 { succeed(["dx": 0, "dy": 0]) }
@@ -761,7 +871,31 @@ func scrollWheel() -> Never {
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: Int32(-dy), wheel2: Int32(-dx), wheel3: 0) {
         event.post(tap: .cghidEventTap)
     }
+    checkCancelled()
     succeed(["dx": dx, "dy": dy])
+}
+
+func releaseAllInputs() -> Never {
+    requireAccessibility()
+    let source = CGEventSource(stateID: .hidSystemState)!
+    let loc = CGEvent(source: nil)?.location ?? .zero
+    let mouseUps: [(CGMouseButton, CGEventType)] = [
+        (.left, .leftMouseUp), (.right, .rightMouseUp), (.center, .otherMouseUp),
+    ]
+    for (button, type) in mouseUps {
+        if let up = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: loc, mouseButton: button) {
+            up.flags = []
+            up.post(tap: .cghidEventTap)
+        }
+    }
+    for keyCode: CGKeyCode in [55, 56, 58, 59, 63] {
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+            up.flags = []
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(5_000)
+    }
+    succeed(["released": true])
 }
 
 // MARK: - Status / permissions
@@ -944,9 +1078,17 @@ func runOverlay(statePath: String, pidPath: String, ttlMs: Int) -> Never {
 
 // MARK: - Dispatch
 
+if ["click", "drag", "type", "key", "scroll"].contains(command) {
+    installCancelHandlers()
+}
+
 switch command {
 case "status":
     status()
+case "app-info":
+    printAppInfo()
+case "release-all":
+    releaseAllInputs()
 case "overlay":
     showOverlay()
 case "overlay-run":
