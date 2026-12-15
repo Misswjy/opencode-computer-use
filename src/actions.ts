@@ -15,6 +15,9 @@ function keys(combo: string, mac: boolean) {
       !/^(?:[a-z0-9]|return|tab|escape|up|down|left|right|space|delete|home|end|pageup|pagedown|f[1-9]|f1[0-2])$/.test(key)) {
     throw new DesktopError("invalid_arguments", `无效的组合键，当前平台修饰键为 ${modifiers.join("、")}。`)
   }
+  // Windows hotkey resolves accelerators across the entire HWND, ignoring the addressed element.
+  if (!mac && parts.length)
+    unavailable("Windows Driver 0.76.2 无法将后台组合键限定到指定控件，可能触发同一窗口内的其他按钮。")
   return parts.length ? { name: "hotkey", keys: [...parts, key] } as const : { name: "press_key", key } as const
 }
 
@@ -39,6 +42,8 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
     case "click":
       if (!mac && action.button === "middle")
         unavailable("Windows Driver 0.76.2 可能把中键点击转成 UIA 的普通按钮动作。")
+      if (!mac && (action.count ?? 1) > 1)
+        unavailable("Windows Driver 0.76.2 在取消后仍继续发送连击，只支持单击。")
       if (token && ((action.button && action.button !== "left") || (action.count ?? 1) !== 1))
         unavailable("控件动作只支持一次左键点击，其他点击需使用窗口截图。")
       return { name: "click", ...location, button: action.button, count: action.count } as const
@@ -47,9 +52,13 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
     case "type":
       // macOS focus_by_pixel can proceed in background even when focus was not confirmed.
       if (!control) throw new DesktopError("target_focus_unconfirmed", "未能核实编辑焦点，请指定编辑控件令牌。")
-      if (!mac && !control.emptyEdit)
-        throw new DesktopError("target_focus_unconfirmed", "无法确认 UIA 插入点或字段为空，已停止输入。")
-      if (mac && !["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role))
+      if (!mac) {
+        if (!control.emptyEdit)
+          throw new DesktopError("target_focus_unconfirmed", "无法确认 UIA 插入点或字段为空，已停止输入。")
+        // Even a read-only Edit advertises set_value. Its WM_CHAR fallback outlives cancellation.
+        unavailable("Windows Driver 0.76.2 无法排除取消后继续发送字符的输入路径，暂不支持后台插入。")
+      }
+      if (!["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role))
         throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的文本控件。")
       return { name: "type_text", element_token: token, text: action.text, literal: true } as const
     case "key":
@@ -59,6 +68,8 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
       // 0.76.2 uses ScrollAmount_Large* even for by=line, and refuses background x/y on Windows.
       if (!mac && (!control?.scrollable || action.by !== "page"))
         unavailable("Windows 后台只支持对可滚动的 UIA 控件按页滚动。")
+      if (!mac && action.amount !== 1)
+        unavailable("Windows Driver 0.76.2 在取消后仍继续翻页并可能激活窗口，每次只支持一页。")
       return { name: "scroll", ...location, direction: action.direction, amount: action.amount, by: action.by } as const
     case "drag":
       point(snapshot, action.fromX, action.fromY)
@@ -110,7 +121,7 @@ export function inputFailure(message: string, raw?: string, reported?: string) {
   // A background_unavailable error can follow a gesture that already sent input.
   if (reported === "refused" || (!reported && [
     "stale_snapshot", "target_changed", "target_focus_unconfirmed", "permission_denied",
-    "background_unavailable", "background_occluded", "background_uipi_blocked",
+    "background_occluded", "background_uipi_blocked",
   ].includes(code))) {
     return { code, reason, effect: "refused", next: code === "stale_snapshot" ? observe : undefined }
   }

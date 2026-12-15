@@ -85,7 +85,7 @@ bun run typecheck
 bun test
 ```
 
-在本机交互桌面构建好 helper 后，可分别运行两项真机验收：
+在本机交互桌面构建好 helper 后，可分别运行真机验收：
 
 ```sh
 bun run test:desktop
@@ -93,9 +93,11 @@ bun run test:background
 ```
 
 - `test:desktop` 启动隔离的 OpenCode 服务和本地模型响应桩，验证授权拒绝、Code Mode、两个窗口的控件及截图内容、重载后再次读取。若 `opencode` 不在 PATH，将 CLI 可执行文件的绝对路径作为第一个参数传入。接入副屏时 B 窗口放在副屏；缺少副屏、Retina 或 Windows 100% / 150% 混合 DPI 时会打印对应的 `SKIP`。
-- `test:background` 在独立 Bun 进程中调用内部 P2 实现，操作测试程序的 B 窗口，核对应用回调、控件回读和 A 窗口状态。Windows 分别运行 WinForms 与 WPF，macOS 使用 AppKit，需另核对运行 Bun 的宿主权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
+- `test:background` 在独立 Bun 进程中调用内部 P2 实现，操作测试程序的 B 窗口，核对应用回调、控件回读和 A 窗口状态。Windows 分别运行 WinForms 与 WPF，包含长文本赋值中断；macOS 使用 AppKit，需另核对运行 Bun 的宿主权限。
+- Windows 上，若已安装 .NET 10 x64 SDK，可用 `bun run test:background --winui` 单独验证 WinUI 3。首次运行从 NuGet 还原依赖，测试程序构建到临时目录。
+- Windows 可另运行 `bun run test:electron "C:\path\to\electron.exe"`。传入独立的 Electron x64 运行时（已验证 45.7.0），脚本使用临时用户目录，创建两个重叠窗口，检查遮挡下的截图、焦点、输入事件和实际滚动位置。
 
-两个脚本在系统临时目录下构建独立测试程序。`bun test` 不会启动这些窗口。
+`bun test` 不会启动这些窗口。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
 `index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、窗口观察与快照，`src/actions.ts` 负责后台动作的参数和结果映射。平台 helper 负责身份、窗口尺寸及权限核对。构建产物位于 `bin/`。
 

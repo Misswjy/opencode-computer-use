@@ -8,7 +8,7 @@ import type { App } from "../src/helper"
 
 const app: App = {
   appId: "win32:exe:C:\\Demo\\Pair.exe", name: "Pair", pid: 42, started: "123", dpi: 96,
-  windowSize: { width: 400, height: 300 }, integrity: 8192, hostIntegrity: 8192,
+  windowSize: { width: 400, height: 300 }, windowClass: "Pair", integrity: 8192, hostIntegrity: 8192,
 }
 const target = { appId: app.appId, pid: app.pid, windowId: "9007199254740993" }
 const windowJSON = `{"windows":[
@@ -353,6 +353,21 @@ test("wrong tokens, missing pixels, higher integrity and expired native sessions
   expect(callTool).not.toHaveBeenCalled()
 })
 
+test("Windows checks the authorized HWND class before token and pixel clicks, even for a renamed host", async () => {
+  const callTool = mock(async () => reply({ effect: "unverifiable" }))
+  const { call, verify } = fixture({ callTool })
+  const { snapshotId } = data(await call("window_state", { target, includeScreenshot: true }))
+  for (const windowClass of ["Chrome_WidgetWin_1", "CefBrowserWindow", null]) {
+    for (const location of [{ elementToken }, { x: 20, y: 30 }]) {
+      verify.mockResolvedValueOnce([{ ...app, windowClass }])
+      expect(data(await call("background", { tool: "click", target, snapshotId, ...location }))).toMatchObject({
+        code: "background_unavailable", route: "none", effect: "refused",
+      })
+    }
+  }
+  expect(callTool).not.toHaveBeenCalled()
+})
+
 test("background typing cannot use a guessed focus, password control or unconfirmed pixel location", async () => {
   const callTool = mock(async () => reply({}))
   for (const mac of [false, true]) {
@@ -365,26 +380,64 @@ test("background typing cannot use a guessed focus, password control or unconfir
     expect(data(await call("background", password)).code).toBe("background_unavailable")
     const combo = { ...base, tool: "key", elementToken, combo: mac ? "win+c" : "cmd+c" }
     expect(data(await call("background", combo)).code).toBe("invalid_arguments")
+    if (!mac) expect(data(await call("background", { ...combo, combo: "ctrl+a" }))).toMatchObject({
+      code: "background_unavailable", effect: "refused", route: "none",
+    })
   }
   expect(callTool).not.toHaveBeenCalled()
 })
 
-test("UIA insertion requires a known empty non-password Edit and is never rewritten as set_value", async () => {
-  const callTool = mock(async (_name: string, _args: string) => reply({
-    route: "accessibility", effect: "confirmed", evidence: [{ kind: "value_readback" }], committed: "unproven",
-  }))
+test("even an empty UIA Edit may fall back to uncancellable WM_CHAR; insertion never becomes replacement", async () => {
+  const callTool = mock(async () => reply({}))
   let value: string | undefined
   const { call } = fixture({ callTool, async getWindowState(input) {
     const result = state(input)
-    Object.assign(result.elements![0], { role: "Edit", isPassword: false, value })
+    Object.assign(result.elements![0], { role: "Edit", enabled: true, isPassword: false, actions: ["set_value"], value })
     return result
   } })
   for (value of [undefined, "initial", ""]) {
     const { snapshotId } = data(await call("window_state", { target }))
     const result = data(await call("background", { tool: "type", target, snapshotId, elementToken, text: " 文字 " }))
-    if (value === "") expect(result).toMatchObject({ effect: "confirmed", committed: "unproven" })
-    else expect(result.code).toBe("target_focus_unconfirmed")
+    expect(result).toMatchObject({
+      code: value === "" ? "background_unavailable" : "target_focus_unconfirmed", route: "none", effect: "refused",
+    })
   }
+  expect(callTool).not.toHaveBeenCalled()
+})
+
+test("Windows refuses multi-event clicks and scrolling before dispatch; the same observation admits one page", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const { call } = fixture({ callTool, async getWindowState(input) {
+    const result = state(input)
+    Object.assign(result.elements![0], { role: "List", actions: ["scroll"] })
+    return result
+  } })
+  const { snapshotId } = data(await call("window_state", { target, includeScreenshot: true }))
+  const scroll = { tool: "scroll", target, snapshotId, elementToken, by: "page", direction: "down" }
+  for (const input of [
+    { ...scroll, amount: 2 }, { ...scroll, amount: 50 },
+    { tool: "click", target, snapshotId, x: 4, y: 5, count: 2 },
+    { tool: "click", target, snapshotId, x: 4, y: 5, count: 3 },
+  ]) expect(data(await call("background", input))).toMatchObject({
+    code: "background_unavailable", route: "none", effect: "refused",
+  })
+  expect(callTool).not.toHaveBeenCalled()
+  await call("background", { ...scroll, amount: 1 })
+  expect(callTool).toHaveBeenCalledTimes(1)
+  const [name, json] = callTool.mock.calls[0]
+  expect(name).toBe("scroll")
+  expect(JSON.parse(json)).toMatchObject({ by: "page", amount: 1, element_token: elementToken, delivery_mode: "background" })
+})
+
+test("macOS insertion sends literal text to the addressed AX edit control", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const { call } = fixture({ callTool, async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXTextField"
+    return result
+  } }, true)
+  const { snapshotId } = data(await call("window_state", { target }))
+  await call("background", { tool: "type", target, snapshotId, elementToken, text: " 文字 " })
   expect(callTool).toHaveBeenCalledTimes(1)
   const [name, json] = callTool.mock.calls[0]
   expect(name).toBe("type_text")
@@ -468,6 +521,16 @@ test("an error after partial input keeps delivery evidence and never reports a r
     driverEffect: "partial", committed: "not_committed", delivery, next: expect.stringContaining("观察"),
   })
   expect(result.suggestion).toBeUndefined()
+})
+
+test("background_unavailable alone cannot prove a gesture was not delivered", async () => {
+  const { call } = fixture({
+    async callTool() { return reply({ code: "background_unavailable", delivery: { delivered_count: 1 } }, true) },
+  })
+  const { snapshotId } = data(await call("window_state", { target }))
+  expect(data(await call("background", { tool: "click", target, snapshotId, elementToken }))).toMatchObject({
+    code: "background_unavailable", effect: "unverifiable", delivery: { delivered_count: 1 }, next: expect.stringContaining("观察"),
+  })
 })
 
 test("SDK readback, a stale token and a timeout have distinct effects", async () => {

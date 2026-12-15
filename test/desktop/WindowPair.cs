@@ -13,7 +13,7 @@ sealed class WindowPair : Form
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
     static bool activated;
-    int presses, downs, moves, ups, arrows;
+    int presses, downs, moves, ups, arrows, edits;
     readonly TextBox edit = new TextBox();
     readonly ListBox list = new ListBox();
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -33,6 +33,7 @@ sealed class WindowPair : Form
         Controls.Add(button);
         edit.AccessibleName = "Edit-" + id;
         edit.Bounds = new Rectangle(12, 56, 120, 26);
+        edit.TextChanged += delegate { edits++; };
         edit.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Left) arrows++; };
         Controls.Add(edit);
         list.AccessibleName = "List-" + id;
@@ -55,7 +56,7 @@ sealed class WindowPair : Form
 
     object State()
     {
-        return new { presses, text = edit.Text, top = list.TopIndex, downs, moves, ups, arrows, activated };
+        return new { presses, text = edit.Text, top = list.TopIndex, downs, moves, ups, arrows, edits, activated };
     }
 
     object Describe()
@@ -77,15 +78,27 @@ sealed class WindowPair : Form
         var a = new WindowPair("A", Screen.PrimaryScreen);
         var b = new WindowPair("B", Screen.AllScreens.FirstOrDefault(s => !s.Primary) ?? Screen.PrimaryScreen);
         var json = new JavaScriptSerializer();
+        // Let the test abort after the edit landed but before EM_REPLACESEL returns.
+        var resume = new AutoResetEvent(false);
+        bool watchEdit = false;
+        b.edit.TextChanged += delegate {
+            if (!watchEdit) return;
+            watchEdit = false;
+            Console.WriteLine("edited");
+            if (!resume.WaitOne(5000)) throw new TimeoutException("No acknowledgement for edit");
+        };
         a.BeginInvoke((Action)delegate {
             Console.WriteLine(json.Serialize(new { A = a.Describe(), B = b.Describe() }));
             new Thread(delegate() {
                 string command;
-                while ((command = Console.ReadLine()) == "state" || command == "resize")
+                while ((command = Console.ReadLine()) != null && command != "quit") {
+                    if (command == "resume") { resume.Set(); continue; }
                     a.Invoke((Action)delegate {
                         if (command == "resize") b.Width -= 80;
+                        if (command == "watch-edit") watchEdit = true;
                         Console.WriteLine(json.Serialize(new { A = a.State(), B = b.State() }));
                     });
+                }
                 a.BeginInvoke((Action)Application.ExitThread);
             }) { IsBackground = true }.Start();
         });

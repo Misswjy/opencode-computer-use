@@ -39,6 +39,7 @@ internal static class Program
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
 
@@ -156,12 +157,16 @@ internal static class Program
                 && !Equal.Equals(query, stem) && !Equal.Equals(query, executable)) return null;
 
             uint? dpi = null;
+            string windowClass = null;
             object windowSize = null;
             if (window != IntPtr.Zero)
             {
                 int owner;
                 if (GetWindowThreadProcessId(window, out owner) == 0 || owner != pid || GetAncestor(window, Root) != window)
                     return null;
+                var className = new StringBuilder(256);
+                if (GetClassName(window, className, className.Capacity) == 0) return null;
+                windowClass = className.ToString();
                 dpi = GetDpiForWindow(window);
                 if (dpi == 0) return null;
                 // Match Cua's window_bounds in physical pixels, not a DPI-virtualized client rectangle.
@@ -171,7 +176,7 @@ internal static class Program
                     windowSize = new { width = rect.Right - rect.Left, height = rect.Bottom - rect.Top };
             }
             int? hostIntegrity = window == IntPtr.Zero ? null : Integrity(Process.GetCurrentProcess().Handle);
-            return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), hostIntegrity, dpi, windowSize };
+            return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), hostIntegrity, dpi, windowSize, windowClass };
         }
         finally { CloseHandle(process); }
     }

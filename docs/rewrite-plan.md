@@ -31,13 +31,23 @@
 ### 可复现验收与 P2 限制（2026-12-15）
 
 - [只读服务验收](../test/desktop/accept.ts)：本机 Windows 11 单屏 96 DPI，`bun run test:desktop` 从模型收到的实际图片核对中心色、尺寸和窗口控件。A 为绿色 `384×220`，B 为蓝色 `1279×201`，重载后再读 A。macOS 服务、Retina、Windows 混合 DPI 及副屏仍需真机运行。
-- [内部后台动作验收](../test/desktop/background.ts)：`bun run test:background` 依次复用独立的 [WinForms](../test/desktop/WindowPair.cs) 和 [WPF](../test/desktop/WpfPair.cs) 双窗口实例。两组都按标签定位 B 窗按钮，点击回调只触发一次，中文赋值经 UIA 和应用回读一致。A 窗状态未变，测试窗口未收到激活事件。真实用户并行输入、计算器、WinUI 3、Windows Electron 与 [macOS AppKit](../test/desktop/WindowPair.swift) 尚待验收。
-- **窗口与控件：** WinForms 依次读取 B、A 两张不同尺寸的图像后，使用 B 的像素坐标再次点击 B 按钮；缩小 B 窗后，旧快照返回 `stale_snapshot`。指定编辑框收到一次左方向键，`ctrl+a` 被 Driver 拒绝。WPF 滑块由 10 变为 76；Driver 对 WPF 文本和滑块赋值都返回 `unverifiable`，实际效果由应用回读证实。
+- [内部后台动作验收](../test/desktop/background.ts)：`bun run test:background` 依次复用独立的 [WinForms](../test/desktop/WindowPair.cs) 和 [WPF](../test/desktop/WpfPair.cs) 双窗口实例；`bun run test:background --winui` 使用 [.NET 10 与 WinUI 3](../test/desktop/winui/WinUiPair.csproj) 单独验收。三组都按标签定位 B 窗按钮，令牌点击回调只触发一次，中文赋值经 UIA 和应用回读一致。A 窗状态未变，测试窗口未收到激活事件。真实用户并行输入、系统计算器与 [macOS AppKit](../test/desktop/WindowPair.swift) 尚待验收。
+- **窗口与控件：** WinForms 依次读取 B、A 两张不同尺寸的图像后，使用 B 的像素坐标再次点击 B 按钮；缩小 B 窗后，旧快照返回 `stale_snapshot`。指定编辑框收到一次左方向键。WPF 和 WinUI 3 的滑块都由 10 变为 76；Driver 对这两种窗口的文本和滑块赋值均返回 `unverifiable`，实际效果由应用回读证实。
+- **组合键：** `ctrl+a` 在 WinForms 被 Driver 拒绝。在 [WinUI 3](../test/desktop/winui/WinUiPair.cs) 中给 `Edit-B` 令牌发送同一组合键，`Action-B` 的按钮回调计数却从 0 变成 1。0.76.2 的 [Windows hotkey](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/hotkey.rs#L306-L329) 按整个窗口查找快捷键，无法限定到指定控件。插件在投递前拒绝 Windows 后台组合键，回归验证 `Ctrl+A` 不再触发按钮。
 - **中键：** 在 Windows 上直接向 WinForms 按钮发送一次像素中键点击，Driver 走 [UIA Invoke](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs#L1393-L1406)，触发了普通按钮回调。内部入口在投递前拒绝 Windows 后台中键点击。
+- **Windows Electron：** [遮挡验收](../test/desktop/electron.ts)使用 [Electron 双窗口程序](../test/desktop/ElectronPair.cjs)和 45.7.0 x64 运行时。A 完全遮挡 B，UIA 和截图边缘颜色分别匹配两窗，B 图像为 `360×243`。B 列表滚动位置从 0 变为 96，中文赋值触发一次 `input`，两次 Driver 结果均为 `unverifiable`。应用回读确认效果。插入、`ctrl+a` 和拖拽被拒绝，未收到相应页面事件。
+- **Chromium 点击：** 单独实测 B 按钮令牌点击走 `synthetic_events`，回调触发一次，但 Electron 收到了 `focus` 事件。[令牌点击](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs#L1030-L1066)和[像素单击](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs#L1336-L1349)共用这条投递路径。按 [Driver 的窗口类判断](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs#L405-L427)，插件在授权后复核目标 HWND，对 `Chrome_WidgetWin_*` / `CefBrowser*` 顶层窗口拒绝后台点击。回归验收核对了两种定位的拒绝、窗口层级、`focus` 和 `WM_ACTIVATEAPP`，两窗均未激活。
 - **启动：** `App Paths` 也包含新版记事本和画图等打包应用的 `WindowsApps` 路径，不能按经典应用启动。按本地化名称识别的未运行计算器返回 `background_unavailable`。另用临时测试程序注入安装记录，实测 `start_minimized:true` 未获前台锁时返回该错误，进程数为 0；成功冷启动仍待验收。
 - **插入与按键：** 0.76.2 的 [UIA 树](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/get_window_state.rs#L207-L214)省略空值。实测 `verify_state` 对空编辑框的 `value_equals:""` 返回 `unknown`。未明确报告空值或无法确认插入点时返回 `target_focus_unconfirmed`，不会改为赋值。macOS 的[后台像素聚焦](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs#L1033-L1046)在未确认焦点时也可能继续。当前内部插入和按键均要求控件令牌。
-- **部分写入：** WinForms 编辑框收到 33,000 个字符的赋值请求，实际只保留 32,767 个。Driver 返回 `write_not_applied`，插件标记为 `unverifiable` 并要求回读。错误码本身不能证明原值仍在。此项验证的是长度上限，长文本中断仍待验证。
-- **滚动：** Windows [UIA 路径](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/uia/scroll.rs#L167-L181)使用 `ScrollAmount_Large*`。直接传 `by:"line",amount:1` 时首行索引从 0 变为 6。内部入口仅接受可滚动控件的 `by:"page"`；按行或后台像素滚动返回 `background_unavailable`。
+- **部分写入：** WinForms 编辑框收到 33,000 个字符的赋值请求，实际只保留 32,767 个。Driver 返回 `write_not_applied`，插件保留 `driverEffect:"mismatch"`、`route:"win32_edit"`，标记为 `unverifiable` 并要求回读。错误码本身不能证明原值仍在。
+- **滚动：** Windows [UIA 路径](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/uia/scroll.rs#L167-L190)使用 `ScrollAmount_Large*`。直接传 `by:"line",amount:1` 时首行索引从 0 变为 6。内部入口仅接受可滚动控件的 `by:"page",amount:1`。
+
+**Windows 执行中取消。** 下列 Driver 边界由独立 WinForms 测试窗口直接记录。插件在进入 SDK 前拦截有后续输入的路径；`test:background` 验证这些拒绝以及实际的赋值中断。
+
+- **连击：** 三次像素点击在首对按下、松开后中断，约 63 ms 时 Promise 抛出 `AbortError`，窗口随后累计收到三对事件。Windows 后台拒绝连击。
+- **翻页：** 收到第一次 `WM_VSCROLL` 后取消。请求一页时首行索引为 7，未激活；请求三页时仍收到后两次滚动，首行索引为 21，窗口被激活。Windows 后台拒绝一次多页。
+- **文本插入：** 直接调用 `type_text`，可写编辑框一次收到 `WM_SETTEXT`，30,000 个字符已生效。只读框和可写框都报告 `Edit`、`enabled:true`、`isPassword:false`、`actions:["set_value"]`。只读框实际进入 [WM_CHAR 回退](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L594-L663)，256 条消息中有 240 条在 Promise 中断且测试窗口收到中断通知后才到达。即使控件树明确给出空值也无法排除这条路径，暂不开放 Windows 后台插入。
+- **显式赋值：** `test:background` 在 B 窗口的 `TextChanged` 回调中暂停 `EM_REPLACESEL` 的返回。此时取消 30,000 个汉字的 `set_value`，插件报告 `cancelled`、`unverifiable`。应用只记录一次修改，内容完整保留；旧快照失效，随后可重新观察。
 - **拖拽取消：** 在临时 WinForms 窗口上直接调用 0.76.2 的 `drag`，800 ms、20 步。第 7 次移动后中断，Promise 立即抛出 `AbortError`，但窗口仍收到其余 13 次移动及松开事件。因此 Windows 后台拖拽在投递前拒绝。macOS 仅做参数映射测试，仍需单独验证取消。
 
 ## 3. 架构与职责
@@ -203,7 +213,7 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 
 动作返回 `mode`、`target`、`effect`、`route`，按需附 `evidence`、`committed`、`code`、`reason` 和 `next`。类型化 `click()` 直接返回 `ActionResult`，拒绝时抛出 `DriverError.Tool`；`callTool()` 返回的 `ToolResult` 则需检查 `isError` 和结构化结果。映射时保留判断所需的字段，不重复打印整个 SDK 响应或截图 Base64。
 
-内部 P2 在将输入交给 SDK 时消耗该窗口的快照。即使返回拒绝，也要重新观察才能发起下一次输入。若 Driver 报告 `partial`、`suspected_noop` 等效果，保留在 `driverEffect`，对外按 `unverifiable` 处理；`background_unavailable` 伴随已投递的证据时同样要求先回读。
+内部 P2 在将输入交给 SDK 时消耗该窗口的快照。即使 Driver 返回拒绝，也要重新观察才能发起下一次输入。若 Driver 报告 `partial`、`mismatch`、`no_drop`、`suspected_noop` 等效果，保留在 `driverEffect`，对外按 `unverifiable` 处理；只有 `background_unavailable` 错误码、没有明确拒绝证据时同样要求先回读。
 
 | 情况 | 结果或错误码 | 后续行为 |
 |---|---|---|

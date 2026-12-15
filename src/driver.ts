@@ -310,6 +310,13 @@ export class DesktopDriver {
       throw new DesktopError("system_permission_missing", "无法核对宿主与目标进程的完整性级别。")
     if (app.integrity != null && app.hostIntegrity != null && app.integrity > app.hostIntegrity)
       throw new DesktopError("background_uipi_blocked", "目标进程完整性级别高于宿主，停止后台输入。")
+    if (!this.macPermissions && action.tool === "click") {
+      if (!app.windowClass)
+        throw new DesktopError("background_unavailable", "无法核对目标窗口类，请重新构建 Windows helper。")
+      // Match 0.76.2's is_chromium_target_window. Both token and pixel clicks can focus the renderer.
+      if (/^(Chrome_WidgetWin_|CefBrowser)/.test(app.windowClass))
+        throw new DesktopError("background_unavailable", "Windows Driver 0.76.2 后台点击 Chromium 窗口可能改变焦点。")
+    }
     const call = inputCall(action, snapshot, session.name, !!this.macPermissions)
     const live = await this.client.getSession({ session: session.name }, { signal }).catch(error => {
       if (error.inner?.errorCode === "session_not_started") this.sessions.delete(id)

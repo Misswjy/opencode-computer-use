@@ -1,13 +1,31 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 
-function buildPair(cwd: string, wpf: boolean) {
+type PairKind = "native" | "wpf" | "winui" | { electron: string }
+
+function preparePair(cwd: string, kind: PairKind) {
+  if (typeof kind === "object") {
+    const exe = realpathSync.native(kind.electron)
+    const args = [`--user-data-dir=${cwd}`, join(import.meta.dir, "ElectronPair.cjs")]
+    return { exe, appId: `win32:exe:${exe}`, args }
+  }
+  if (kind === "winui") {
+    const dotnet = Bun.which("dotnet")
+    assert(dotnet, "WinUI 3 验收需要把 .NET 10 SDK 的 dotnet.exe 加入 PATH。")
+    const project = join(import.meta.dir, "winui", "WinUiPair.csproj")
+    const output = join(cwd, "winui")
+    execFileSync(dotnet, ["build", project, "--artifacts-path", join(cwd, "artifacts"), "--output", output, "--nologo"],
+      { windowsHide: true, stdio: "inherit" })
+    const exe = join(output, "WinUiPair.exe")
+    return { exe, appId: `win32:exe:${exe}` }
+  }
   if (process.platform === "win32") {
+    const wpf = kind === "wpf"
     const name = wpf ? "WpfPair" : "WindowPair"
     const exe = join(cwd, `${name}.exe`)
     const framework = join(process.env.WINDIR!, "Microsoft.NET/Framework64/v4.0.30319")
@@ -37,28 +55,39 @@ function buildPair(cwd: string, wpf: boolean) {
 }
 
 type WindowInfo = { windowId: string; dpi: number; secondary: boolean; contentWidth: number; contentHeight: number }
-type WindowState = { presses: number; text: string; top?: number; downs?: number; arrows?: number; slider?: number }
+type WindowState = {
+  presses: number; text: string; top?: number; downs?: number; arrows?: number; slider?: number; edits?: number
+}
 
-export async function startPair(kind: "native" | "wpf" = "native") {
+export async function startPair(kind: PairKind = "native") {
   assert(["win32-x64", "darwin-arm64"].includes(`${process.platform}-${process.arch}`))
+  assert(kind === "native" || process.platform === "win32")
   const parent = join(tmpdir(), "opencode")
   mkdirSync(parent, { recursive: true })
   const cwd = mkdtempSync(join(parent, "computer-use-"))
-  const { exe, appId } = buildPair(cwd, kind === "wpf")
-  const pair = spawn(exe, [], { cwd, windowsHide: true, timeout: 90_000 })
+  const { exe, appId, args = [] } = preparePair(cwd, kind)
+  const pair = spawn(exe, args, { cwd, windowsHide: true, timeout: 90_000 })
   const finished = once(pair, "exit")
   pair.stderr.pipe(process.stderr)
   const lines = createInterface({ input: pair.stdout })[Symbol.asyncIterator]()
   const read = async <T>() => {
-    const line = await lines.next()
+    // The Windows Electron executable emits an empty line on attaching stdio.
+    let line = await lines.next()
+    while (!line.done && !line.value.trim()) line = await lines.next()
     assert(!line.done, "测试窗口意外退出")
     return JSON.parse(line.value) as Record<"A" | "B", T>
   }
   return {
     cwd, appId, pid: pair.pid!, ids: await read<WindowInfo>(),
-    state(command: "state" | "resize" = "state") {
+    state(command: "state" | "resize" | "watch-edit" = "state") {
       pair.stdin.write(`${command}\n`)
       return read<WindowState>()
+    },
+    async cancelOnEdit(controller: AbortController) {
+      const event = await lines.next()
+      assert.equal(event.value, "edited")
+      controller.abort()
+      pair.stdin.write("resume\n")
     },
     async close() {
       pair.stdin.end("quit\n")

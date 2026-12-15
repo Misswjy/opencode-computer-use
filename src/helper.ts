@@ -22,6 +22,7 @@ const running = identity.extend({
   integrity: z.int().nullish(),
   hostIntegrity: z.int().nullish(),
   dpi: z.number().positive().nullish(),
+  windowClass: z.string().min(1).nullish(),
   windowSize: z.object({ width: z.number().positive(), height: z.number().positive() }).nullish(),
 })
 

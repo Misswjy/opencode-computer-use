@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:desktop": "bun ./test/desktop/accept.ts",
-    "test:background": "bun ./test/desktop/background.ts"
+    "test:background": "bun ./test/desktop/background.ts",
+    "test:electron": "bun ./test/desktop/electron.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.5.1",

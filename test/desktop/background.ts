@@ -11,7 +11,7 @@ const call = {
   sessionID: "pair", agent: "fixture", id: "call", messageID: "message", signal: new AbortController().signal,
 } as ToolContext
 
-async function exercise(kind: "native" | "wpf") {
+async function exercise(kind: "native" | "wpf" | "winui") {
   const driver = await loadDriver()
   if (driver instanceof DesktopError) throw driver
   const pair = await startPair(kind)
@@ -39,8 +39,8 @@ async function exercise(kind: "native" | "wpf") {
     }
     return { snapshotId: state.snapshotId, token, image: state.image, elements: state.elements }
   }
-  async function act(request: object) {
-    const result = await desktop.background(request, call)
+  async function act(request: object, signal = call.signal) {
+    const result = await desktop.background(request, { ...call, signal })
     assert(typeof result.content === "string")
     return JSON.parse(result.content)
   }
@@ -76,6 +76,11 @@ async function exercise(kind: "native" | "wpf") {
       if (windows) {
         const middle = await act({ tool: "click", target, snapshotId, x, y, button: "middle" })
         assert.equal(middle.code, "background_unavailable")
+        for (const count of [2, 3]) {
+          const multi = await act({ tool: "click", target, snapshotId, x, y, count })
+          assert.equal(multi.code, "background_unavailable")
+          assert.equal(multi.route, "none")
+        }
         assert.equal((await pair.state()).B.presses, 1)
       }
       await send({ tool: "click", snapshotId, x, y })
@@ -105,13 +110,22 @@ async function exercise(kind: "native" | "wpf") {
     assert.equal((await pair.state()).B.text, value)
     console.log(`PASS 中文赋值、控件树与应用回读一致 (${write.effect})`)
 
-    if (kind === "wpf") {
+    if (kind === "wpf" || kind === "winui") {
+      if (kind === "winui") {
+        const combo = await act({
+          tool: "key", target, snapshotId: updated.snapshotId, elementToken: updated.token(role, "Edit-B"), combo: "ctrl+a",
+        })
+        assert.equal(combo.code, "background_unavailable")
+        assert.equal(combo.route, "none")
+        assert.equal((await pair.state()).B.presses, 1)
+        console.log("PASS WinUI 3 编辑框的组合键未触发声明同名快捷键的按钮")
+      }
       assert.equal(initial.B.slider, 10)
       const slider = await send({
         tool: "set_value", snapshotId: updated.snapshotId, elementToken: updated.token("Slider", "Slider-B"), value: "76",
       })
       assert.equal((await pair.state()).B.slider, 76)
-      console.log(`PASS WPF 滑块应用回读 10 → 76 (${slider.effect})`)
+      console.log(`PASS ${kind} 滑块应用回读 10 → 76 (${slider.effect})`)
     } else if (windows) {
       const edit = { target, snapshotId: updated.snapshotId, elementToken: updated.token(role) }
       assert.equal((await act({ ...edit, tool: "type", text: "X" })).code, "target_focus_unconfirmed")
@@ -124,6 +138,9 @@ async function exercise(kind: "native" | "wpf") {
       const list = await observe()
       const scroll = { tool: "scroll", snapshotId: list.snapshotId, elementToken: list.token("List"), direction: "down", amount: 1 }
       assert.equal((await act({ target, ...scroll, by: "line" })).code, "background_unavailable")
+      const multi = await act({ target, ...scroll, by: "page", amount: 3 })
+      assert.equal(multi.code, "background_unavailable")
+      assert.equal(multi.route, "none")
       assert.equal((await pair.state()).B.top, 0)
       await send({ ...scroll, by: "page" })
       const frame = await observe(true)
@@ -132,15 +149,37 @@ async function exercise(kind: "native" | "wpf") {
       const { B } = await pair.state()
       assert(B.top! > 0)
       assert.equal(B.downs, 0)
-      console.log("PASS 拒绝中键、不确定插入、组合键、按行滚动、拖拽；按页滚动已回读")
+      console.log("PASS 拒绝中键、连击、插入、组合键、按行或多页滚动、拖拽；单页滚动已回读")
 
       const partial = await act({
         tool: "set_value", target, snapshotId: frame.snapshotId, elementToken: frame.token(role), value: "X".repeat(33_000),
       })
       assert.equal(partial.code, "write_not_applied")
       assert.equal(partial.effect, "unverifiable")
+      assert.equal(partial.driverEffect, "mismatch")
+      assert.equal(partial.route, "win32_edit")
       assert.equal((await pair.state()).B.text.length, 32_767)
       console.log("PASS 长文本部分写入：33,000 个字符实际回读 32,767")
+
+      const fresh = await observe()
+      const request = {
+        tool: "set_value", target, snapshotId: fresh.snapshotId, elementToken: fresh.token(role), value: "文".repeat(30_000),
+      }
+      const before = await pair.state("watch-edit")
+      const controller = new AbortController()
+      const pending = act(request, controller.signal)
+      // If the Driver refuses before delivery, fail on its response rather than waiting for an edit.
+      await Promise.race([pair.cancelOnEdit(controller), pending])
+      const cancelled = await pending
+      assert.equal(cancelled.code, "cancelled", cancelled.reason)
+      assert.equal(cancelled.effect, "unverifiable")
+      assert.equal((await act(request)).code, "stale_snapshot")
+      const next = await observe()
+      assert.notEqual(next.snapshotId, fresh.snapshotId)
+      const after = await pair.state()
+      assert.equal(after.B.edits, before.B.edits! + 1)
+      assert.equal(after.B.text, request.value)
+      console.log("PASS 30,000 字赋值在控件回调中取消：只写入一次、旧快照失效、恢复观察")
     }
     assert.deepEqual((await pair.state()).A, initial.A)
     console.log("PASS 同进程 A 窗口未被操作")
@@ -149,5 +188,9 @@ async function exercise(kind: "native" | "wpf") {
   }
 }
 
-await exercise("native")
-if (windows) await exercise("wpf")
+if (process.argv[2] === "--winui") {
+  await exercise("winui")
+} else {
+  await exercise("native")
+  if (windows) await exercise("wpf")
+}
