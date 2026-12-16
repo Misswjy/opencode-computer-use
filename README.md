@@ -2,9 +2,40 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。按应用授权，在后台启动应用、观察指定窗口并操作控件。
 
-**[macOS Apple Silicon 安装与首次验证](./docs/macos.md)** · 提供 9 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 目前提供 8 个工具，已验证服务读取及独立进程中的部分后台动作，暂未发布。
+**macOS Apple Silicon** 提供 9 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 暂未发布。
 
-[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
+## 让 AI 帮你安装
+
+把下面的提示词复制给能操作本机终端和配置文件的 AI：
+
+```text
+请阅读 https://raw.githubusercontent.com/Misswjy/opencode-computer-use/main/docs/install-ai.md
+并按文档在这台 Mac 上安装 opencode-computer-use，配置到当前用户的 OpenCode V2。
+如果已在项目仓库中，直接读取本地 docs/install-ai.md。请保留现有配置和权限，安装后验证插件加载，告诉我还需要手动开启哪些系统权限。
+```
+
+[查看 AI 安装指南](./docs/install-ai.md) · [手动安装与首次验证](./docs/macos.md)
+
+## 用 npm 安装
+
+需要原生 arm64 Node.js、npm、Xcode Command Line Tools 和 OpenCode V2。**请使用下方完整 GitHub Release URL**。npm 上的无作用域同名包属于其他项目，不要直接运行 `npm install opencode-computer-use`。
+
+```sh
+(
+  set -e
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.1.0-npm"
+  npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.1.0/opencode-computer-use-0.1.0-darwin-arm64.tar.gz
+  cd "$dest/node_modules/opencode-computer-use"
+  ./build.sh
+  ./bin/cua-helper status
+  node -p 'require("node:url").pathToFileURL(process.cwd()).href'
+)
+```
+
+把最后输出的 `file:` URL 填入[加载与授权](#加载与授权)的 `plugins` 数组，再合并三条权限规则。保留整个 `dest` 目录，插件依赖也安装在其中。此方式不需要单独安装 Bun。
+
+也可[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)，按[手动安装指南](./docs/macos.md)使用 Bun 锁定依赖。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
 
 设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。Cua Driver 是唯一执行引擎，旧版工具接口已移除。
 
