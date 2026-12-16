@@ -53,6 +53,9 @@ const macClickInput = clickInput.extend({
   modifiers: z.array(z.literal("shift")).length(1).optional().describe("仅前台窗口截图坐标可用 [\"shift\"]。"),
 })
 const typeInput = z.strictObject({ ...interactive, elementToken, text: text.min(1) })
+const macTypeInput = typeInput.extend({
+  method: z.literal("unicode").optional().describe("仅微信前台：传 AXWindow 令牌，向已有光标逐字输入。省略时使用编辑控件。"),
+})
 const valueInput = z.strictObject({ ...common, elementToken, value: text })
 const keyInput = z.strictObject({ ...interactive, elementToken, combo: name })
 const scrollInput = z.strictObject({
@@ -72,7 +75,7 @@ const actionTools = {
   },
   type: {
     input: typeInput,
-    description: "向指定编辑控件的插入点输入原文，不替换整个字段。仅 macOS 支持；网页控件可能拒绝。前台只接受单批普通文本（最多 16 个 UTF-16 单元，不含回车、换行或制表符）。不要将插入请求改成赋值。",
+    description: "向指定编辑控件的插入点输入原文，不替换整个字段。仅 macOS 支持；网页控件可能拒绝。微信前台自绘输入框已有光标时可使用 AXWindow 令牌和 method:\"unicode\" 逐字输入，投递后核对草稿。前台只接受单批普通文本（最多 16 个 UTF-16 单元，不含回车、换行或制表符）。不要将插入请求改成赋值。",
   },
   set_value: {
     input: valueInput,
@@ -91,7 +94,7 @@ const actionTools = {
 const actionInput = z.discriminatedUnion("tool", [
   launchInput.extend({ tool: z.literal("launch") }),
   macClickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
-  typeInput.extend({ tool: z.literal("type"), ...location }),
+  macTypeInput.extend({ tool: z.literal("type"), ...location }),
   valueInput.extend({ tool: z.literal("set_value") }),
   keyInput.extend({ tool: z.literal("key"), elementToken: elementToken.optional() }),
   scrollInput.extend({ tool: z.literal("scroll"), amount: z.int().min(1).max(50) }),
@@ -222,7 +225,10 @@ export function createDesktop(
       const mode = action?.mode ?? "background"
       if (mode === "foreground" && !mac)
         throw new DesktopError("invalid_arguments", "当前平台仅支持后台操作。")
-      // Driver 0.76.2 posts additional key pairs for every 16 UTF-16 units and for control keys.
+      if (action?.tool === "type" && action.method === "unicode" &&
+          (mode !== "foreground" || action.target.appId !== "com.tencent.xinWeChat" || !action.elementToken))
+        throw new DesktopError("invalid_arguments", "逐字输入仅支持微信前台窗口，请指定 AXWindow 令牌。")
+      // Both paths share the foreground text limit. Never turn text into a submit key.
       if (action?.tool === "type" && mode === "foreground" && (action.text.length > 16 || /[\r\n\t]/.test(action.text)))
         throw new DesktopError("foreground_unavailable", "前台插入只支持单批普通文本，已停止投递。")
       const target = "target" in request ? request.target : undefined
@@ -335,6 +341,7 @@ export function createDesktop(
         const positioned = tool === "click" || tool === "scroll"
         const supportsForeground = tool !== "set_value" && tool !== "launch"
         const schema = mac && tool === "click" ? macClickInput
+          : mac && tool === "type" ? macTypeInput
           : supportsForeground && !mac ? definition.input.extend({ mode: common.mode }) : definition.input
         editor.add({
           name: tool, options, description: definition.description + (mac && supportsForeground
@@ -344,6 +351,10 @@ export function createDesktop(
             ...(mac && tool === "click" && {
               if: { required: ["modifiers"] },
               then: { required: ["mode", "x", "y"], properties: { mode: { const: "foreground" } } },
+            }),
+            ...(mac && tool === "type" && {
+              if: { required: ["method"] },
+              then: { required: ["mode"], properties: { mode: { const: "foreground" } } },
             }),
             ...(positioned && { oneOf: [
               { required: ["elementToken"], not: { anyOf: [{ required: ["x"] }, { required: ["y"] }] } },

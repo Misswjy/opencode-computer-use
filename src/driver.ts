@@ -3,7 +3,7 @@ import type {
   CuaDriverLike, MacOsPermissionStatus, ToolResult, WindowElement, WindowObservation, WindowStateOutput,
 } from "@trycua/cua-driver"
 import type { InputAction, Target, WindowRequest } from "./desktop"
-import type { App, Identity } from "./helper"
+import { postUnicode, type App, type Identity } from "./helper"
 import { inputCall, inputFailure, inputOutcome, uncertain } from "./actions"
 import { checkCancelled, DesktopError, driverError } from "./errors"
 import { dependencies } from "../package.json"
@@ -160,7 +160,10 @@ async function captureImage<Space extends "window-image" | "desktop-image">(
 export class DesktopDriver {
   private readonly sessions = new Map<string, Session>()
 
-  constructor(private readonly client: Client, private readonly macPermissions?: () => MacOsPermissionStatus) {}
+  constructor(
+    private readonly client: Client, private readonly macPermissions?: () => MacOsPermissionStatus,
+    private readonly typeUnicode = postUnicode,
+  ) {}
 
   get macOS() { return !!this.macPermissions }
 
@@ -359,6 +362,17 @@ export class DesktopDriver {
       throw new DesktopError("stale_snapshot", "Driver 会话已失效，请重新观察。")
     // Once sent, even an unconfirmed gesture can change the UI. A second input needs a fresh observation.
     session.snapshots.delete(windowKey(app.pid, target.windowId))
+    if (call.name === "unicode") {
+      const result = await this.typeUnicode(app.pid, target.windowId, call.text, signal).then(({ posted, code, reason }) => {
+        if (posted === 0) return { route: "none", effect: "refused", code, reason }
+        return {
+          route: "global_input", effect: "unverifiable", posted, code, reason,
+          next: "请回读微信草稿核对实际输入，投递数量不代表写入成功，不要自动重放。",
+        }
+      }).catch(error => uncertain(signal.aborted ? "cancelled" : error.killed ? "timeout" : "helper_failed",
+        "逐字输入已中断，可能已写入部分文字。"))
+      return { content: JSON.stringify({ mode, target, method: "unicode", ...result }) }
+    }
     const result = await this.client.callTool(call.name, call.json, { signal }).then(inputOutcome).catch(error => {
       const code = error.inner?.errorCode || (error.name === "TimeoutError" ? "timeout" : "driver_error")
       return { route: "unknown", ...inputFailure(error.inner?.message || "未能确认 Driver 投递结果。", code) }

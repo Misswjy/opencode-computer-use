@@ -35,6 +35,7 @@ function state(input: GetWindowStateInput): WindowStateOutput {
 function fixture(
   overrides: Partial<ConstructorParameters<typeof DesktopDriver>[0]> = {},
   mac = false, disabledElectronDragApps: string[] = [],
+  typeUnicode?: ConstructorParameters<typeof DesktopDriver>[2],
 ) {
   const events: string[] = []
   const sessions: string[] = []
@@ -58,7 +59,7 @@ function fixture(
     async shutdown() { events.push("shutdown") },
     uniffiDestroy() { events.push("destroy") },
     ...overrides,
-  }, mac ? () => ({ accessibility: true, screenRecording: true }) : undefined)
+  }, mac ? () => ({ accessibility: true, screenRecording: true }) : undefined, typeUnicode)
   const assert = mock(async () => {})
   const installed = mock(async () => [{ appId: app.appId, name: app.name }])
   const resolve = mock(async () => [app])
@@ -586,6 +587,68 @@ test("macOS insertion sends literal text to the addressed AX edit control", asyn
   const [name, json] = callTool.mock.calls[0]
   expect(name).toBe("type_text")
   expect(JSON.parse(json)).toMatchObject({ text: " 文字 ", literal: true, element_token: elementToken, delivery_mode: "background" })
+})
+
+test("WeChat Unicode input is opt-in, foreground-only and bound to a fresh AXWindow token", async () => {
+  const wechat = { ...app, appId: "com.tencent.xinWeChat", focused: true }
+  const win = { appId: wechat.appId, pid: wechat.pid, windowId: "43" }
+  const post = mock(async () => ({ posted: 4 }))
+  const callTool = mock(async () => reply({}))
+  const { call, resolve, assert, verify } = fixture({ callTool, async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXWindow"
+    result.elements![1] = { role: "AXButton", depth: 1, elementIndex: 1n, elementToken: "button" }
+    return result
+  } }, true, [], post)
+  resolve.mockResolvedValue([wechat])
+  const { snapshotId } = data(await call("window_state", { target: win }))
+  const input = { target: win, snapshotId, mode: "foreground", elementToken, method: "unicode", text: "中文测试" }
+  for (const change of [{ mode: undefined }, { mode: "background" }, { target }, { method: "paste" }])
+    expect(data(await call("type", { ...input, ...change })).code).toBe("invalid_arguments")
+  expect(data(await fixture().call("type", input)).code).toBe("invalid_arguments")
+  expect(data(await call("type", { ...input, text: "提交\r" })).code).toBe("foreground_unavailable")
+  expect(data(await call("type", { ...input, text: "字".repeat(17) })).code).toBe("foreground_unavailable")
+  expect(data(await call("type", { ...input, method: undefined })).code).toBe("target_focus_unconfirmed")
+  expect(data(await call("type", { ...input, elementToken: "button" })).code).toBe("invalid_arguments")
+  expect(data(await call("type", { ...input, elementToken: "missing" })).code).toBe("stale_snapshot")
+  const denial = new Error("foreground denied")
+  assert.mockResolvedValueOnce(undefined).mockRejectedValueOnce(denial)
+  await expect(call("type", input)).rejects.toBe(denial)
+  verify.mockResolvedValueOnce([{ ...wechat, focused: false }])
+  expect(data(await call("type", input)).code).toBe("target_focus_unconfirmed")
+  expect(post).not.toHaveBeenCalled()
+
+  const fresh = { ...input, snapshotId: data(await call("window_state", { target: win })).snapshotId }
+  expect(data(await call("type", fresh))).toMatchObject({
+    method: "unicode", mode: "foreground", route: "global_input", effect: "unverifiable", posted: 4,
+  })
+  expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({ action: "desktop_foreground", resources: [wechat.appId] }))
+  expect(post).toHaveBeenCalledWith(win.pid, win.windowId, input.text, expect.any(AbortSignal))
+  expect(data(await call("type", fresh)).code).toBe("stale_snapshot")
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(callTool).not.toHaveBeenCalled()
+})
+
+test("Unicode input distinguishes focus loss before and after posting and never replays interrupted drafts", async () => {
+  const wechat = { ...app, appId: "com.tencent.xinWeChat", focused: true }
+  const win = { appId: wechat.appId, pid: wechat.pid, windowId: "43" }
+  const code = "target_focus_unconfirmed"
+  const post = mock(async () => ({ posted: 0, code })).mockResolvedValueOnce({ posted: 2, code })
+  const { call, resolve } = fixture({ async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXWindow"
+    return result
+  } }, true, [], post)
+  resolve.mockResolvedValue([wechat])
+  async function insert() {
+    const { snapshotId } = data(await call("window_state", { target: win }))
+    return data(await call("type", { target: win, snapshotId, elementToken, mode: "foreground", method: "unicode", text: "中文测试" }))
+  }
+  expect(await insert()).toMatchObject({ code, posted: 2, effect: "unverifiable", next: expect.any(String) })
+  expect(await insert()).toMatchObject({ code, effect: "refused", route: "none" })
+  post.mockRejectedValueOnce(new Error("interrupted"))
+  expect(await insert()).toMatchObject({ code: "helper_failed", effect: "unverifiable" })
+  expect(post).toHaveBeenCalledTimes(3)
 })
 
 test("macOS maps the per-action delivery contract and discloses the Electron drag path", async () => {

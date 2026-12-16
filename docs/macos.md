@@ -70,6 +70,8 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
 
 输入默认在后台执行。每步后重新观察，效果未知或取消时先回读，避免重复输入。需前台接管时，先征得用户同意，让用户点击目标窗口标题栏，重新观察到 `focused:true` 后，仅对 `click`、`type`、`key`、`scroll` 显式传 `mode:"foreground"`。前台像素单击可传 `modifiers:["shift"]`。前台文本限 16 个 UTF-16 单元且不含回车、换行或 Tab。拖拽未开放。
 
+微信（`com.tencent.xinWeChat`）的自绘输入框没有编辑控件时，先确认目标输入框已有光标。使用最新快照的 `AXWindow` 令牌调用 `tools.desktop.type({target, snapshotId, elementToken, mode:"foreground", method:"unicode", text:"中文测试"})`。每个字符间隔 150 毫秒，失焦即停，不使用剪贴板或发送消息。`posted` 仅表示投递的字符数，请核对草稿，不自动重放。
+
 ## 4. 排查和升级
 
 **从旧版迁移：** 过去保存的 `desktop` 应用授权也适用于后台输入。升级前请核对已有规则，按需撤销不再需要的授权，并补上第 2 节的前台输入和主屏截图规则。旧版工具接口已移除；使用旧调用方式的提示词和脚本需改为先列出窗口、选取 `target`，再通过 `window_state` 获取最新 `snapshotId` 后操作。

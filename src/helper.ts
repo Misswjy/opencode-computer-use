@@ -84,6 +84,19 @@ async function run(args: string[], signal: AbortSignal): Promise<unknown> {
   return result.apps
 }
 
+const unicodeResult = z.object({
+  posted: z.int().nonnegative(), code: z.string().optional(), reason: z.string().optional(),
+})
+
+export async function postUnicode(pid: number, windowId: string, text: string, signal: AbortSignal) {
+  checkCancelled(signal)
+  // Keep draft text out of argv and permission metadata.
+  const task = execute(binary, ["type-unicode", String(pid), windowId], { encoding: "utf8", signal, timeout: 10_000 })
+  task.child.stdin!.end(text)
+  const { stdout } = await task
+  return unicodeResult.parse(JSON.parse(stdout))
+}
+
 export const helper = {
   async installed(query: string, signal: AbortSignal) {
     return z.array(identity).parse(await run(["installed", query], signal))

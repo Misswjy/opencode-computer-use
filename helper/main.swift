@@ -63,6 +63,45 @@ func isFocused(_ pid: pid_t, _ id: CGWindowID) -> Bool {
     return axWindowID(window as! AXUIElement, &focused) == .success && focused == id
 }
 
+// WeChat's custom editor has no AX text token. One Unicode key pair per
+// Character works where a single event containing the entire string does not.
+func typeUnicode(_ pid: pid_t, _ id: CGWindowID) -> Never {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    guard let text = String(data: data, encoding: .utf8), !text.isEmpty, text.utf16.count <= 16,
+          text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+        respond(["posted": 0, "code": "invalid_arguments", "reason": "仅支持 1–16 个 UTF-16 单元的普通文本。"])
+    }
+    guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.tencent.xinWeChat" else {
+        respond(["posted": 0, "code": "target_changed", "reason": "目标进程不是微信。"])
+    }
+    guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else {
+        respond(["posted": 0, "code": "system_permission_missing", "reason": "请检查辅助功能和键盘事件投递权限。"])
+    }
+    guard let source = CGEventSource(stateID: .privateState) else {
+        respond(["posted": 0, "code": "helper_failed", "reason": "无法创建键盘事件源。"])
+    }
+    var posted = 0
+    for character in text {
+        if posted > 0 { Thread.sleep(forTimeInterval: 0.15) }
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+            respond(["posted": posted, "code": "helper_failed", "reason": "无法创建键盘事件。"])
+        }
+        let units = Array(String(character).utf16)
+        for event in [down, up] {
+            event.flags = []
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+        }
+        guard isFocused(pid, id) else {
+            respond(["posted": posted, "code": "target_focus_unconfirmed", "reason": "微信目标窗口失焦，已停止逐字输入。"])
+        }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        posted += 1
+    }
+    respond(["posted": posted])
+}
+
 // Check just the supplied CGWindowID. Window discovery and capture belong to the embedded Driver.
 func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
     guard let app = NSRunningApplication(processIdentifier: pid), var info = identify(app) else { return nil }
@@ -91,6 +130,11 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
 switch args.first {
 case "glow":
     runGlow()
+case "type-unicode" where args.count == 3:
+    guard let pid = pid_t(args[1]), pid > 0, let id = CGWindowID(args[2]), id != kCGNullWindowID else {
+        respond(["posted": 0, "code": "invalid_arguments", "reason": "无效的微信窗口。"])
+    }
+    typeUnicode(pid, id)
 case "status":
     respond(["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()])
 case "installed" where args.count == 2:
@@ -106,5 +150,5 @@ case "verify" where args.count == 2 || args.count == 3:
     let window = args.count == 3 ? args[2] : nil
     respond(["apps": pids.compactMap { verify($0, window: window) }])
 default:
-    respond(["code": "bad_args", "reason": "Expected status, installed, resolve, verify or glow."])
+    respond(["code": "bad_args", "reason": "Expected status, installed, resolve, verify, type-unicode or glow."])
 }

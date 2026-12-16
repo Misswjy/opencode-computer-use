@@ -28,7 +28,7 @@ function point(snapshot: Snapshot, x: number, y: number) {
   return { x, y }
 }
 
-// Only these literal SDK calls can reach the native binding. Never copy arbitrary input fields.
+// Only these literal operations can reach the native bindings. Never copy arbitrary input fields.
 function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
   const token = "elementToken" in action ? action.elementToken : undefined
   const control = token ? snapshot.tokens.get(token) : undefined
@@ -61,6 +61,11 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
         // Even a read-only Edit advertises set_value. Its WM_CHAR fallback outlives cancellation.
         unavailable("Windows Driver 0.76.2 无法排除取消后继续发送字符的输入路径，暂不支持后台插入。")
       }
+      if (action.method === "unicode") {
+        if (control.role !== "AXWindow" || action.mode !== "foreground" || snapshot.target.appId !== "com.tencent.xinWeChat")
+          throw new DesktopError("invalid_arguments", "逐字输入需要微信前台窗口的 AXWindow 令牌。")
+        return { name: "unicode", text: action.text } as const
+      }
       if (!["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role))
         throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的文本控件。")
       return { name: "type_text", element_token: token, text: action.text, literal: true } as const
@@ -82,7 +87,9 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
 }
 
 export function inputCall(action: InputAction, snapshot: Snapshot, session: string, mac: boolean) {
-  const { name, ...args } = parameters(action, snapshot, mac)
+  const operation = parameters(action, snapshot, mac)
+  if (operation.name === "unicode") return operation
+  const { name, ...args } = operation
   // Bun 1.3 / Node 22 support rawJSON. windowId has already passed the decimal u64 schema.
   const { rawJSON } = JSON as JSON & { rawJSON(text: string): unknown }
   const window = { pid: snapshot.target.pid, window_id: rawJSON(snapshot.target.windowId) }

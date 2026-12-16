@@ -104,7 +104,7 @@ bun install --frozen-lockfile
 | `desktop_window_state` | 必填 `target`。默认读取 AX / UIA 树；可选 `query`、`maxDepth`、`maxElements`。设置 `includeScreenshot: true` 同时取图，再设置 `includeTree: false` 则只取图。 |
 | `desktop_launch` | `app` 为应用名称或 `appId`，优先复用运行中的实例并列出窗口。Windows 打包应用须先手动打开。不接受 PID、裸路径或启动参数。 |
 | `desktop_click` | 左键单击，指定 `elementToken` 或窗口截图像素 `x,y`。macOS 前台像素单击可加 `modifiers:["shift"]`。macOS Electron 后台仅支持令牌，Windows Chromium 拒绝后台点击。 |
-| `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`。仅 macOS 支持，网页输入框可能拒绝。 |
+| `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`。仅 macOS 支持，网页输入框可能拒绝。微信前台可显式选择 `method:"unicode"` 逐字输入。 |
 | `desktop_set_value` | 用 `elementToken` 指定控件，以字符串 `value` 替换整个值。支持滑块等控件；macOS 原生单行文本框暂不支持。 |
 | `desktop_key` | 指定 `elementToken` 和 `combo`，如 `left`、`return`。macOS 还支持 `shift+left` 等组合键，Windows 仅支持单键。 |
 | `desktop_scroll` | 指定 `elementToken` 或窗口截图像素 `x,y`，`direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 仅支持可滚动控件令牌和 `page`。 |
@@ -132,6 +132,16 @@ desktop_window_state(target=<同一 target>, includeScreenshot=true)
 后台操作失败时先回读。用户同意接管并将指定窗口置前后，重新调用 `desktop_window_state`，确认 `focused:true`，再向 `click`、`type`、`key` 或 `scroll` 显式传入 `mode:"foreground"`。前台输入可能移动鼠标或使用真实键盘。前台插入限一批普通文本（最多 16 个 UTF-16 单元，不含回车、换行、Tab）。
 
 插件在获得授权并排队后重新核对系统前台 PID 和 AX 焦点窗口。后台操作刚结束时，Driver 可能撤回应用自行发起的置前。遇到 `target_focus_unconfirmed` 时，请手动点击目标窗口的标题栏，再重新观察；同应用的另一个窗口也不算匹配。插件不自动切前台或重放后台动作。
+
+**微信逐字输入。** 微信（`com.tencent.xinWeChat`）的自绘聊天框没有暴露编辑控件时，先确认光标在目标输入框。用最新控件树中 `AXWindow` 的 `elementToken` 调用：
+
+```js
+await tools.desktop.type({
+  target, snapshotId, elementToken, mode: "foreground", method: "unicode", text: "中文测试",
+})
+```
+
+Swift helper 按字符发送 Unicode 键盘事件，间隔 150 毫秒，每个字符前复核前台进程和窗口。它不使用剪贴板，不按回车。窗口焦点不能证明光标在哪个控件；`posted` 仅表示已投递的字符数，结果为 `unverifiable` 时请核对草稿，尤其是中途失焦或取消时。省略 `method` 仍要求编辑控件，不自动切换输入方式。
 
 Shift 单击仅支持 `mode:"foreground"`、`modifiers:["shift"]` 和当前窗口截图的 `x,y`，不能搭配控件令牌。拖拽和多批次前台文本在 Driver 0.76.2 取消后仍会继续投递，见[前台中断验收记录](./docs/rewrite-plan.md#macos-p3-验收2026-12-16)。
 
@@ -175,7 +185,7 @@ bun run test:background
 
 `bun test` 不会启动这些窗口。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
-`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点，配合 `src/activity.ts` 绘制蓝光。构建产物位于 `bin/`。
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入，配合 `src/activity.ts` 绘制蓝光。构建产物位于 `bin/`。
 
 历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [蓝光设计](./docs/activity-glow.md)
 
