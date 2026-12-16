@@ -1,0 +1,69 @@
+# opencode-computer-use · macOS Apple Silicon
+
+这是 [OpenCode V2](https://opencode.ai/docs/plugins) 的本地目录插件。安装需要联网下载依赖，并在本机编译 Swift helper。已验证环境：macOS 27.2.1 arm64、OpenCode 2.5.1、[Bun](https://bun.sh) 1.3.11、Cua Driver 0.76.2。
+
+## 1. 安装
+
+使用 Apple Silicon 原生终端，准备好 Xcode Command Line Tools（缺少时运行 `xcode-select --install`）。从 [GitHub Release](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.1.0) 下载以下两个附件，放在同一目录，先校验，再解压到要长期保留的位置：
+
+```sh
+shasum -a 256 -c opencode-computer-use-0.1.0-darwin-arm64.tar.gz.sha256
+mkdir -p "$HOME/.local/share/opencode-plugins"
+tar -xzf opencode-computer-use-0.1.0-darwin-arm64.tar.gz -C "$HOME/.local/share/opencode-plugins"
+cd "$HOME/.local/share/opencode-plugins/opencode-computer-use-0.1.0-darwin-arm64"
+```
+
+从 Git 安装可直接进入仓库根目录，从这里开始：
+
+```sh
+bun install --production --frozen-lockfile
+./build.sh
+./bin/cua-helper status
+bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'
+```
+
+保留可选依赖，Driver 和 sharp 都需要平台原生包。`build.sh` 编译 `bin/cua-helper` 并验证 ad-hoc 签名。最后一条命令输出插件目录的 `file:` URL，包含中文或空格的路径也可直接复制。
+
+## 2. 配置与授权
+
+将下列内容合并到 `~/.config/opencode/opencode.jsonc`（全局）或项目的 `opencode.jsonc`，把示例 URL 换成上一步输出。已有 `opencode.json` 时直接合并到该文件。若已有 `plugins` 或 `permissions`，向数组追加条目。权限按最后一条匹配规则生效，把这三条放在通配允许规则之后。
+
+```json
+{
+  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.1.0-darwin-arm64"],
+  "permissions": [
+    { "action": "desktop", "resource": "*", "effect": "ask" },
+    { "action": "desktop_foreground", "resource": "*", "effect": "ask" },
+    { "action": "desktop_display", "resource": "primary", "effect": "ask" }
+  ]
+}
+```
+
+- `desktop` 按 Bundle ID 授权，**启动、观察和后台输入共用同一授权**。允许某个应用也允许对它执行后台动作。
+- `desktop_foreground` 是指定应用的额外前台输入授权，可能使用真实键鼠。`desktop_display` 单独授权整个主屏截图，可能包含其他应用。
+- 在“系统设置 → 隐私与安全性”中，为实际运行 OpenCode 服务的宿主开启辅助功能（控件树和输入）和屏幕录制（截图）。`status` 只说明 helper 的权限，最终以服务内调用为准。
+
+## 3. 首次验证
+
+打开计算器，在 OpenCode 交互会话中提出：“请只列出计算器的窗口，读取一个窗口的控件并附上该窗口截图。”核对授权中的应用和返回的窗口。再试：“请在后台用计算器算 123 + 456，读回结果并附上窗口截图。”结果应为 `579`。非交互式 `opencode run` 默认会自动拒绝需要询问的请求。
+
+在 Code Mode 中用 `tools.desktop.windows({app:"com.apple.calculator"})` 选取 `target`，再用 `tools.desktop.window_state({target, includeScreenshot:true})` 获取控件和窗口截图。共 9 个工具：
+
+| 用途 | 工具与限制 |
+|---|---|
+| 启动与观察 | `launch`、`windows`、`window_state`。启动优先复用实例；读取每次生成新的 `snapshotId`。 |
+| 指定窗口输入 | `click` 左键单击、`type` 插入、`set_value` 整值替换、`key` 按键、`scroll` 单单位滚动。传回原始 `target` 和最新 `snapshotId`，优先用 `elementToken`。坐标仅限点击、滚动，使用这次窗口截图内的像素。原生单行文本框不支持整值替换。 |
+| 主屏观察 | `screenshot({mode:"foreground", display:"primary"})` 仅返回主屏图，不能作为输入快照。 |
+
+输入默认在后台执行。每步后重新观察，效果未知或取消时先回读，避免重复输入。需前台接管时，先征得用户同意，让用户点击目标窗口标题栏，重新观察到 `focused:true` 后，仅对 `click`、`type`、`key`、`scroll` 显式传 `mode:"foreground"`。前台像素单击可传 `modifiers:["shift"]`。前台文本限 16 个 UTF-16 单元且不含回车、换行或 Tab。拖拽未开放。
+
+## 4. 排查和升级
+
+**从旧版迁移：** 过去保存的 `desktop` 应用授权也适用于后台输入。升级前请核对已有规则，按需撤销不再需要的授权，并补上第 2 节的前台输入和主屏截图规则。旧版工具接口已移除；使用旧调用方式的提示词和脚本需改为先列出窗口、选取 `target`，再通过 `window_state` 获取最新 `snapshotId` 后操作。
+
+- 找不到工具：确认 `plugins` 指向含 `package.json` 和 `index.ts` 的**目录**。保存配置后可在 TUI 执行 `/reload`。不要把压缩包传给 `opencode plugin add`。
+- `driver_unavailable`：在安装目录运行 `bun -p 'process.arch'`，应为 `arm64`。重新执行上述依赖安装命令，确认装入 `@trycua/cua-driver-darwin-arm64@0.76.2`。
+- `helper_failed`：在当前安装目录重新执行 `./build.sh`。`system_permission_missing`：按返回信息核对服务宿主的系统权限。
+- 升级：在新目录完成安装，替换原 `plugins` 条目，重新验证后再移除旧目录。卸载：移除该目录配置和仅为本插件添加的权限规则，重载并确认 `desktop` 工具已消失，再删除安装目录。
+
+项目采用 MIT 许可。发布包内附 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`，后者包含 Cua Driver 及 Node 原生运行时声明。

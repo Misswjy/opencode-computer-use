@@ -10,6 +10,8 @@
   },
   "scripts": {
     "build": "./build.sh",
+    "pack:macos": "bun ./scripts/macos.ts pack",
+    "test:release:macos": "bun ./scripts/macos.ts verify",
     "build:windows": "powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ./build.ps1",
     "typecheck": "tsc --noEmit",
     "test": "bun test",

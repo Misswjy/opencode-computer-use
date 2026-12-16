@@ -68,7 +68,7 @@ const actionTools = {
   },
   click: {
     input: clickInput,
-    description: "左键单击。优先用 elementToken；或使用最新窗口截图内的像素 x、y，不能混用。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
+    description: "左键单击。优先用 elementToken；或使用最新窗口截图内的像素 x、y，不能混用。macOS 仅前台像素单击可加 modifiers:[\"shift\"]。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
   },
   type: {
     input: typeInput,

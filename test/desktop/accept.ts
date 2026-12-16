@@ -1,12 +1,11 @@
 // Only the opt-in --foreground run uses real input and a covered primary display.
 import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
-import { writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { promisify } from "node:util"
 import sharp from "sharp"
-import { helper } from "../../src/helper"
 import { startPair } from "./pair"
 
 const windows = process.platform === "win32"
@@ -14,6 +13,9 @@ const foreground = process.argv.includes("--foreground")
 assert(!foreground || process.platform === "darwin", "前台验收仅支持 macOS")
 const cli = process.argv.slice(2).find(arg => arg !== "--foreground") ?? Bun.which("opencode")
 assert(cli, "请把 OpenCode V2 CLI 加入 PATH，或把可执行文件绝对路径作为参数传入。")
+const release = process.env.TEST_PLUGIN_DIR
+const plugin = release ? Bun.pathToFileURL(release + "/") : new URL("../../", import.meta.url)
+const { helper }: typeof import("../../src/helper") = await import(new URL("src/helper.ts", plugin).href)
 const pair = await startPair()
 const { cwd, appId, ids } = pair
 const env = { ...process.env }
@@ -53,10 +55,12 @@ const model = Bun.serve({
   },
 })
 
-function configure(allow: boolean, interactive = false) {
+function configure({ allow = false, interactive = false, plugins = [plugin.href], permissions }: {
+  allow?: boolean; interactive?: boolean; plugins?: string[]; permissions?: object[]
+} = {}) {
   writeFileSync(join(cwd, "opencode.json"), JSON.stringify({
-    plugins: [new URL("../../", import.meta.url).href],
-    permissions: [
+    plugins,
+    permissions: permissions ?? [
       { action: "desktop", resource: "*", effect: "deny" },
       { action: "desktop_foreground", resource: "*", effect: "deny" },
       { action: "desktop_display", resource: "*", effect: "deny" },
@@ -75,7 +79,7 @@ function configure(allow: boolean, interactive = false) {
   }))
 }
 
-configure(false)
+configure()
 const server = spawn(cli, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { ...opts, timeout: 90_000 })
 server.stderr.resume()
 let fronted = false
@@ -100,21 +104,20 @@ try {
   const list = `const result = await tools.desktop.windows({app:${pair.pid}});
     const list = typeof result === "string" ? JSON.parse(result) : result;`
   const target = { appId, pid: pair.pid, windowId: ids.B.windowId }
+  const click = (mode: string) => `return await tools.desktop.click({
+    target:${JSON.stringify(target)}, snapshotId:"denied", elementToken:"denied", mode:"${mode}"
+  })`
   const initial = await pair.state()
   assert.match(await run(`${list} return list`), /Permission denied: desktop/)
-  assert.match(await run(`return await tools.desktop.click({
-    target:${JSON.stringify(target)}, snapshotId:"denied", elementToken:"denied"
-  })`), /Permission denied: desktop/)
+  assert.match(await run(click("background")), /Permission denied: desktop/)
   assert.deepEqual(await pair.state(), initial)
   console.log("PASS desktop 同时拒绝读取和后台点击")
-  configure(true)
+  configure({ allow: true })
   await invoke("api", "post", "/api/location/reload")
   const display = `return await tools.desktop.screenshot({mode:"foreground", display:"primary"})`
   if (!windows) {
     assert.match(await run(display), /Permission denied: desktop_display/)
-    assert.match(await run(`return await tools.desktop.click({
-      target:${JSON.stringify(target)}, snapshotId:"denied", elementToken:"denied", mode:"foreground"
-    })`), /Permission denied: desktop_foreground/)
+    assert.match(await run(click("foreground")), /Permission denied: desktop_foreground/)
     console.log("PASS desktop 允许时，主屏截图和前台输入仍可独立拒绝")
   }
   const snapshots = new Set<string>()
@@ -209,10 +212,43 @@ try {
     console.log("PASS 同一 desktop 应用授权：六个后台工具、快照失效、B 窗回读及 A 窗隔离")
   }
   if (foreground) {
-    configure(true, true)
+    configure({ allow: true, interactive: true })
     await invoke("api", "post", "/api/location/reload")
   }
   await checkBackground()
+  if (release) {
+    const catalog = `return search({namespace:"desktop", limit:30}).items.map(item => item.path).sort()`
+    const expected = ["click", "key", "launch", "screenshot", "scroll", "set_value", "type", "window_state", "windows"]
+      .map(name => `tools.desktop.${name}`)
+    assert.deepEqual(JSON.parse(await run(catalog)), expected)
+    // Non-interactive `opencode run` rejects ask requests and prints their exact resources.
+    const guide = readFileSync(new URL("README.md", plugin), "utf8")
+    const { permissions } = JSON.parse(guide.match(/```json\n([\s\S]+?)\n```/)![1])
+    const ask = async (program: string, action: string, resource: string) => {
+      code = program
+      const { stderr } = await invoke("run", "--format", "json", "-m", "fixture/test", "--title", "Ask test", "Observe fixture")
+      assert(stderr.includes(`permission requested: ${action} (${resource}); auto-rejecting`), stderr)
+    }
+    assert.deepEqual(permissions.at(-1), { action: "desktop_display", resource: "primary", effect: "ask" })
+    configure({ permissions })
+    await invoke("api", "post", "/api/location/reload")
+    await ask(`${list} return list`, "desktop", appId)
+    await ask(click("background"), "desktop", appId)
+    await ask(display, "desktop_display", "primary")
+    configure({ permissions: [...permissions, { action: "desktop", resource: appId, effect: "allow" }] })
+    await invoke("api", "post", "/api/location/reload")
+    await ask(click("foreground"), "desktop_foreground", appId)
+    console.log("PASS 安装指南 ask：观察与后台点击共用 Bundle ID，前台输入和主屏单独询问")
+    configure({ plugins: [] })
+    await invoke("api", "post", "/api/location/reload")
+    assert.deepEqual(JSON.parse(await run(catalog)), [])
+    configure({ allow: true })
+    await invoke("api", "post", "/api/location/reload")
+    assert.deepEqual(JSON.parse(await run(catalog)), expected)
+    const restored = JSON.parse(await run(`${list} return list`))
+    assert(restored.windows.some((w: { target: typeof target }) => w.target.windowId === target.windowId))
+    console.log("PASS 发布包九个工具、卸载后目录清空、重新加载后读取原窗口")
+  }
   if (foreground) {
     const { A, B } = await pair.state()
     // Unlike a physical click, a programmatic activation is considered self-activation

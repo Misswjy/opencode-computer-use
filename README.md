@@ -2,11 +2,13 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。按应用授权，在后台启动应用、观察指定窗口并操作控件。
 
-**macOS 提供 9 个工具**：窗口观察和后台操作共 8 个，另有独立的主屏截图。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 目前提供 8 个工具，已验证服务读取及独立进程中的部分后台动作，前台操作和蓝光待实现。
+**[macOS Apple Silicon 安装与首次验证](./docs/macos.md)** · 提供 9 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 目前提供 8 个工具，已验证服务读取及独立进程中的部分后台动作，暂未发布。
+
+[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
 
 设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。Cua Driver 是唯一执行引擎，旧版工具接口已移除。
 
-## 构建
+## 从仓库构建
 
 安装 [Bun](https://bun.sh)（验证版本 1.3.11）和 OpenCode V2。在仓库根目录安装依赖，保留与系统和架构匹配的可选原生包：
 
@@ -38,7 +40,7 @@ bun install --frozen-lockfile
 
 ## 加载与授权
 
-在 OpenCode 的 `opencode.json` 或 `opencode.jsonc` 中合并以下配置，路径指向构建好的**插件目录**。Windows 示例路径为 `file:///C:/opencode-computer-use`。
+在 OpenCode 的 `opencode.json` 或 `opencode.jsonc` 中合并以下配置，路径指向构建好的**插件目录**。可在该目录运行 `bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'` 获取 URL。Windows 示例路径为 `file:///C:/opencode-computer-use`。
 
 ```json
 {
@@ -51,7 +53,7 @@ bun install --frozen-lockfile
 }
 ```
 
-插件 ID 为 `computer-use`。若已放在自动发现的插件目录中，只需配置权限。**启动、观察和后台输入共用 `desktop` 应用授权。** 过去保存的应用规则也适用于后台操作。macOS 前台输入额外检查 `desktop_foreground`，主屏截图只检查 `desktop_display`。请显式配置以上两条新规则：OpenCode 的通配允许规则也会匹配插件权限。每次调用都由 OpenCode 按规则决定是否询问。应用权限的资源是已核实的 `appId`：
+插件 ID 为 `computer-use`。若已放在自动发现的插件目录中，只需配置权限。**启动、观察和后台输入共用 `desktop` 应用授权。** 过去保存的应用规则也适用于后台操作。macOS 前台输入额外检查 `desktop_foreground`，主屏截图只检查 `desktop_display`。OpenCode 使用最后一条匹配的规则，以上三条应放在通配允许规则之后。应用权限的资源是已核实的 `appId`：
 
 | 平台 | 资源 |
 |---|---|
@@ -101,6 +103,19 @@ desktop_window_state(target=<同一 target>, includeScreenshot=true)
 Shift 单击仅支持 `mode:"foreground"`、`modifiers:["shift"]` 和当前窗口截图的 `x,y`，不能搭配控件令牌。拖拽和多批次前台文本在 Driver 0.76.2 取消后仍会继续投递，见[前台中断验收记录](./docs/rewrite-plan.md#macos-p3-验收2026-12-16)。
 
 屏幕边缘的柔和蓝光表示后台活动，较亮的蓝光表示前台操作或主屏观察。连续操作间保持提示，切换工具、等待授权或会话结束时淡出。主屏截图采集期间暂时隐藏蓝光。
+
+## macOS 打包与发布验收
+
+在已安装开发依赖的仓库根目录运行：
+
+```sh
+bun run pack:macos
+bun run test:release:macos
+```
+
+第一条命令在 `dist/` 生成版本化源码包和 SHA-256 校验文件。包内保留 `bun.lock`、插件源码、Swift helper 源码、构建脚本、许可声明和[安装指南](./docs/macos.md)。安装机本地编译签名。分发时将两个文件一起提供。
+
+第二条命令验收已有包：核对校验和与文件清单，在独立目录安装生产依赖、编译签名，启动隔离 OpenCode 服务验证后台读写、权限、九个工具、卸载及重载，再移除临时副本的原生包检查诊断。需要可交互的 macOS 桌面和下述真机测试权限。
 
 ## 开发与验证
 
