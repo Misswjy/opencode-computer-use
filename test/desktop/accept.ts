@@ -1,4 +1,4 @@
-// Opt-in local acceptance test. Only the two windows created below may be read.
+// Opt-in local acceptance test. Only target the isolated app created below.
 import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { writeFileSync } from "node:fs"
@@ -90,8 +90,14 @@ try {
   }
   const list = `const result = await tools.desktop.windows({app:${pair.pid}});
     const list = typeof result === "string" ? JSON.parse(result) : result;`
+  const target = { appId, pid: pair.pid, windowId: ids.B.windowId }
+  const initial = await pair.state()
   assert.match(await run(`${list} return list`), /Permission denied: desktop/)
-  console.log("PASS desktop 权限拒绝")
+  assert.match(await run(`return await tools.desktop.click({
+    target:${JSON.stringify(target)}, snapshotId:"denied", elementToken:"denied"
+  })`), /Permission denied: desktop/)
+  assert.deepEqual(await pair.state(), initial)
+  console.log("PASS desktop 同时拒绝读取和后台点击")
   configure(true)
   await invoke("api", "post", "/api/location/reload")
   const snapshots = new Set<string>()
@@ -128,6 +134,61 @@ try {
   if (windows && !(scales.has(96) && scales.has(144)))
     console.log("SKIP 100% / 150% 混合 DPI：显示配置不匹配")
   if (!windows && Math.max(ids.A.dpi, ids.B.dpi) < 144) console.log("SKIP Retina：未检测到 2× 屏幕")
+
+  // All observations and inputs must share the same live OpenCode session.
+  const actions = await run(`
+    const decode = value => typeof value === "string" ? JSON.parse(value) : value;
+    const launch = decode(await tools.desktop.launch({app:${JSON.stringify(appId)}}));
+    if (launch.launch !== "reused") return launch;
+    const target = launch.windows.find(w => w.target.windowId === "${ids.B.windowId}")?.target;
+    if (!target || target.pid !== ${pair.pid}) return launch;
+    const observe = async () => decode(await tools.desktop.window_state({target}));
+    const address = async (role, label) => {
+      const frame = await observe();
+      const element = frame.elements.find(e => e.role === role && (!label || e.label === label));
+      return {target, snapshotId: frame.snapshotId, elementToken: element.elementToken};
+    };
+    const button = await address("${windows ? "Button" : "AXButton"}", "Action-B");
+    const click = decode(await tools.desktop.click(button));
+    if (click.code) return click;
+    const stale = decode(await tools.desktop.click(button));
+    const field = () => address("${windows ? "Edit" : "AXTextField"}");
+    const typed = decode(await tools.desktop.type({...await field(), text:"中文"}));
+    const key = decode(await tools.desktop.key({...await field(), combo:"left"}));
+    ${windows ? `
+    const value = decode(await tools.desktop.set_value({...await field(), value:"后台 579"}));
+    const scroll = decode(await tools.desktop.scroll({...await address("List"), direction:"down", by:"page", amount:1}));
+    ` : `
+    const value = decode(await tools.desktop.set_value({...await address("AXSlider"), value:"76"}));
+    const frame = decode(await tools.desktop.window_state({target, includeScreenshot:true}));
+    const scale = frame.image.width / ${ids.B.contentWidth};
+    const scroll = decode(await tools.desktop.scroll({target, snapshotId:frame.snapshotId,
+      x:Math.round(200*scale), y:Math.round(frame.image.height-35*scale), direction:"down", by:"line", amount:1}));
+    `}
+    const edit = (await observe()).elements.find(e => e.role === "${windows ? "Edit" : "AXTextField"}");
+    return {click, stale, typed, key, value, scroll, text:edit.value};
+  `)
+  const report = JSON.parse(actions)
+  assert.equal(report.stale?.code, "stale_snapshot", actions)
+  for (const result of [report.click, report.key, report.value, report.scroll, ...(!windows ? [report.typed] : [])]) {
+    assert.deepEqual(result.target, target)
+    assert.equal(result.mode, "background")
+    assert(!result.code && ["confirmed", "unverifiable"].includes(result.effect), actions)
+    assert.notEqual(result.route, "global_input")
+  }
+  if (windows) assert.equal(report.typed.effect, "refused")
+  const { A, B } = await pair.state()
+  assert.deepEqual(A, initial.A)
+  assert.equal(B.presses, 1)
+  assert.equal(B.arrows, 1)
+  assert.equal(B.text, windows ? "后台 579" : "中文")
+  assert.equal(report.text, B.text)
+  if (windows) assert(B.top! > 0)
+  else {
+    assert.equal(B.slider, 76)
+    assert.equal(B.wheels, 1)
+  }
+  console.log("PASS 同一 desktop 应用授权：六个后台工具、快照失效、B 窗回读及 A 窗隔离")
 } finally {
   server.kill()
   model.stop(true)

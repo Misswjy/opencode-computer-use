@@ -31,16 +31,19 @@ func installed(_ query: String) -> [[String: String]] {
 func identify(_ app: NSRunningApplication, query: String? = nil) -> [String: Any]? {
     guard !app.isTerminated, app.processIdentifier > 0,
           let url = app.bundleURL, let id = app.bundleIdentifier, !id.isEmpty,
-          Bundle(url: url)?.bundleIdentifier == id,
-          let started = app.launchDate else { return nil }
+          Bundle(url: url)?.bundleIdentifier == id else { return nil }
     let bundleName = url.deletingPathExtension().lastPathComponent
     let name = app.localizedName ?? bundleName
     if let query, ![id, name, bundleName].contains(where: { $0.caseInsensitiveCompare(query) == .orderedSame }) {
         return nil
     }
+    // NSRunningApplication.launchDate is nil for apps started outside Launch Services.
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(app.processIdentifier, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
     return [
         "appId": id, "name": name, "pid": app.processIdentifier,
-        "started": String(started.timeIntervalSince1970),
+        "started": "\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)",
         "electron": FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path),
     ]
 }

@@ -42,12 +42,15 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
     case "click":
       if (!mac && action.button === "middle")
         unavailable("Windows Driver 0.76.2 可能把中键点击转成 UIA 的普通按钮动作。")
-      if (!mac && (action.count ?? 1) > 1)
-        unavailable("Windows Driver 0.76.2 在取消后仍继续发送连击，只支持单击。")
-      if (token && ((action.button && action.button !== "left") || (action.count ?? 1) !== 1))
+      if ((action.count ?? 1) > 1)
+        unavailable("Driver 0.76.2 在取消后仍继续发送连击，只支持单击。")
+      if (token && action.button && action.button !== "left")
         unavailable("控件动作只支持一次左键点击，其他点击需使用窗口截图。")
       return { name: "click", ...location, button: action.button, count: action.count } as const
     case "set_value":
+      // Native AXTextField replacement is retyped one key at a time. Web fields use AXValue.
+      if (mac && control?.role === "AXTextField" && !control.web)
+        unavailable("macOS Driver 0.76.2 可能在取消后继续逐字替换原生单行文本，已停止赋值。")
       return { name: "set_value", element_token: action.elementToken, value: action.value } as const
     case "type":
       // macOS focus_by_pixel can proceed in background even when focus was not confirmed.
@@ -68,17 +71,13 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
       // 0.76.2 uses ScrollAmount_Large* even for by=line, and refuses background x/y on Windows.
       if (!mac && (!control?.scrollable || action.by !== "page"))
         unavailable("Windows 后台只支持对可滚动的 UIA 控件按页滚动。")
-      if (!mac && action.amount !== 1)
-        unavailable("Windows Driver 0.76.2 在取消后仍继续翻页并可能激活窗口，每次只支持一页。")
+      if (action.amount !== 1)
+        unavailable("Driver 0.76.2 在取消后仍继续滚动，每次只支持一个滚动单位。")
       return { name: "scroll", ...location, direction: action.direction, amount: action.amount, by: action.by } as const
     case "drag":
       point(snapshot, action.fromX, action.fromY)
       point(snapshot, action.toX, action.toY)
-      if (!mac) unavailable("Windows Driver 0.76.2 在取消后仍继续发送拖拽事件，暂不支持。")
-      return {
-        name: "drag", from_x: action.fromX, from_y: action.fromY, to_x: action.toX, to_y: action.toY,
-        duration_ms: action.durationMs, button: action.button, steps: 6,
-      } as const
+      unavailable("Driver 0.76.2 在取消后仍继续发送拖拽事件，暂不支持。")
   }
 }
 

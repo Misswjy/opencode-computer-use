@@ -1,20 +1,22 @@
-// Windows only. UI actions come from the test's embedded Driver. The app's
+// UI actions come from the test's embedded Driver. The app's
 // stdin channel can only read the fixture state or end the test.
 const { app, BrowserWindow, screen } = require("electron")
 const assert = require("node:assert/strict")
 const { createReadStream } = require("node:fs")
 const { createInterface } = require("node:readline")
+const mac = process.platform === "darwin"
+if (mac) app.setActivationPolicy("accessory")
 
 async function openWindow(id) {
   const { x, y } = screen.getPrimaryDisplay().workArea
   const pad = id === "A" ? 12 : 0
   const win = new BrowserWindow({
     title: `OC Electron ${id}`, frame: false, show: false, skipTaskbar: true, resizable: false,
-    x: x + 32 - pad, y: y + 32 - pad, width: 360 + pad * 2, height: 244 + pad * 2,
+    x: x + 32 - pad, y: y + 32 - pad + (mac && id === "A" ? 280 : 0), width: 360 + pad * 2, height: 244 + pad * 2,
   })
   const activation = { focus: 0, activated: 0 }
   win.on("focus", () => activation.focus++)
-  win.hookWindowMessage(0x001c, wParam => { // WM_ACTIVATEAPP
+  if (!mac) win.hookWindowMessage(0x001c, wParam => { // WM_ACTIVATEAPP
     if (wParam.readUInt32LE()) activation.activated++
   })
   const html = `<!doctype html>
@@ -49,7 +51,8 @@ async function openWindow(id) {
 function describe({ win }) {
   const bounds = win.getContentBounds()
   return {
-    windowId: String(win.getNativeWindowHandle().readBigUInt64LE()), dpi: 96 * screen.getPrimaryDisplay().scaleFactor,
+    windowId: mac ? win.getMediaSourceId().split(":")[1] : String(win.getNativeWindowHandle().readBigUInt64LE()),
+    dpi: (mac ? 72 : 96) * screen.getPrimaryDisplay().scaleFactor,
     secondary: false, contentWidth: bounds.width, contentHeight: bounds.height,
   }
 }
@@ -66,7 +69,7 @@ async function run() {
     if (command !== "state") break
     const cover = A.win.getContentBounds()
     const target = B.win.getContentBounds()
-    assert(cover.x <= target.x && cover.y <= target.y &&
+    if (!mac) assert(cover.x <= target.x && cover.y <= target.y &&
       cover.x + cover.width >= target.x + target.width && cover.y + cover.height >= target.y + target.height)
     const [a, b] = await Promise.all([A, B].map(async ({ win, activation }) => ({
       ...await win.webContents.executeJavaScript("readState()"), ...activation,

@@ -27,9 +27,14 @@ const windowInput = z.strictObject({
 export type WindowRequest = z.infer<typeof windowInput>
 export type Target = WindowRequest["target"]
 
-const common = { target: targetInput, snapshotId: name, mode: z.literal("background").optional() }
+const common = {
+  target: targetInput,
+  snapshotId: name.describe("该窗口最新一次 desktop_window_state 返回的 snapshotId。投递后重新观察。"),
+  mode: z.literal("background").optional(),
+}
 const pixel = z.int().nonnegative()
-const location = { elementToken: name.optional(), x: pixel.optional(), y: pixel.optional() }
+const elementToken = name.describe("该快照 elements 中返回的控件令牌。")
+const location = { elementToken: elementToken.optional(), x: pixel.optional(), y: pixel.optional() }
 const button = z.enum(["left", "middle", "right"]).optional()
 const text = z.string().regex(/^[^\0]*$/)
 const launchName = name.refine(value =>
@@ -37,16 +42,53 @@ const launchName = name.refine(value =>
   /^win32:aumid:[^\\/:!\s]+![^\\/:!\s]+$/i.test(value) ||
   !/^\+?\d+$|^-|\s--?\w|[\\/:*?"<>|\r\n]/.test(value), "只接受应用名称或已核实的 appId。")
 
+const launchInput = z.strictObject({ app: launchName })
+const clickInput = z.strictObject({
+  ...common, ...location, button: z.literal("left").optional(), count: z.literal(1).optional(),
+})
+const typeInput = z.strictObject({ ...common, elementToken, text: text.min(1) })
+const valueInput = z.strictObject({ ...common, elementToken, value: text })
+const keyInput = z.strictObject({ ...common, elementToken, combo: name })
+const scrollInput = z.strictObject({
+  ...common, ...location, direction: z.enum(["up", "down", "left", "right"]),
+  amount: z.literal(1), by: z.enum(["line", "page"]),
+})
+
+// Only these operations are public. The internal test entry also exercises refused Driver paths.
+const backgroundTools = {
+  launch: {
+    input: launchInput,
+    description: "按应用名称或 appId 后台启动，优先复用已运行实例并返回窗口列表。不接受路径、PID 或启动参数。Windows 打包应用需先手动打开。window_not_ready 时重新列出窗口，不要重复启动。",
+  },
+  click: {
+    input: clickInput,
+    description: "后台左键单击。优先用 elementToken；或使用最新窗口截图内的像素 x、y，不能混用。macOS Electron 仅接受令牌，Windows Chromium 不支持后台点击。",
+  },
+  type: {
+    input: typeInput,
+    description: "向指定编辑控件的插入点输入原文，不替换整个字段。仅 macOS 支持；网页控件可能拒绝。不要将插入请求改成赋值。",
+  },
+  set_value: {
+    input: valueInput,
+    description: "按 elementToken 显式替换完整控件值，例如滑块或网页输入框，value 为字符串。macOS 原生单行文本框不支持。写入不等于业务提交。",
+  },
+  key: {
+    input: keyInput,
+    description: "向指定控件发送一次按键，如 left、return。macOS 可用 shift+left 等组合键，修饰键为 cmd、ctrl、shift、option；Windows 仅支持单键。",
+  },
+  scroll: {
+    input: scrollInput,
+    description: "后台滚动一个单位，使用 elementToken 或最新窗口截图的像素 x、y。Windows 只支持可滚动控件令牌和 by=page。回读窗口确认实际位置。",
+  },
+}
+
 const backgroundInput = z.discriminatedUnion("tool", [
-  z.strictObject({ tool: z.literal("launch"), app: launchName }),
-  z.strictObject({ tool: z.literal("click"), ...common, ...location, button, count: z.int().min(1).max(3).optional() }),
-  z.strictObject({ tool: z.literal("type"), ...common, ...location, text: text.min(1) }),
-  z.strictObject({ tool: z.literal("set_value"), ...common, elementToken: name, value: text }),
-  z.strictObject({ tool: z.literal("key"), ...common, elementToken: name.optional(), combo: name }),
-  z.strictObject({
-    tool: z.literal("scroll"), ...common, ...location, direction: z.enum(["up", "down", "left", "right"]),
-    amount: z.int().min(1).max(50), by: z.enum(["line", "page"]),
-  }),
+  launchInput.extend({ tool: z.literal("launch") }),
+  clickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
+  typeInput.extend({ tool: z.literal("type"), ...location }),
+  valueInput.extend({ tool: z.literal("set_value") }),
+  keyInput.extend({ tool: z.literal("key"), elementToken: elementToken.optional() }),
+  scrollInput.extend({ tool: z.literal("scroll"), amount: z.int().min(1).max(50) }),
   z.strictObject({
     tool: z.literal("drag"), ...common, fromX: pixel, fromY: pixel, toX: pixel, toY: pixel,
     durationMs: z.int().min(0).max(10_000).optional(), button,
@@ -207,11 +249,13 @@ export function createDesktop(
   }
 
   return {
-    // Internal P2 entry point: the OpenCode registry stays read-only until both hosts pass P1.
     background: (input: unknown, call: Call) => execute("background", input, call),
 
     register(editor: Pick<ToolEditor, "namespace" | "add">) {
-      editor.namespace({ name: "desktop", description: "在后台只读观察本机已授权应用的指定窗口（macOS / Windows）。" })
+      editor.namespace({
+        name: "desktop",
+        description: "按应用授权，后台观察和操作指定窗口。先选窗口再读快照，逐步操作并回读。效果未知时禁止自动重放或切换前台。",
+      })
       const options = { namespace: "desktop", codemode: true }
       editor.add({
         name: "windows", options,
@@ -231,6 +275,24 @@ export function createDesktop(
         },
         execute: (input, call) => execute("window_state", input, call),
       })
+      for (const [tool, definition] of Object.entries(backgroundTools)) {
+        const positioned = tool === "click" || tool === "scroll"
+        editor.add({
+          name: tool, options, description: definition.description,
+          input: {
+            ...z.toJSONSchema(definition.input, { target: "draft-7" }),
+            ...(positioned && { oneOf: [
+              { required: ["elementToken"], not: { anyOf: [{ required: ["x"] }, { required: ["y"] }] } },
+              { required: ["x", "y"], not: { required: ["elementToken"] } },
+            ] }),
+          },
+          execute: async (input, call) => {
+            const parsed = definition.input.safeParse(input)
+            if (!parsed.success) return { content: JSON.stringify({ code: "invalid_arguments", reason: parsed.error.issues[0].message }) }
+            return execute("background", { ...parsed.data, tool }, call)
+          },
+        })
+      }
     },
 
     async endSession(id: string) {

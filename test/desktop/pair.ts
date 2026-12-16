@@ -12,7 +12,7 @@ function preparePair(cwd: string, kind: PairKind) {
   if (typeof kind === "object") {
     const exe = realpathSync.native(kind.electron)
     const args = [`--user-data-dir=${cwd}`, join(import.meta.dir, "ElectronPair.cjs")]
-    return { exe, appId: `win32:exe:${exe}`, args }
+    return { exe, appId: process.platform === "darwin" ? "com.github.Electron" : `win32:exe:${exe}`, args }
   }
   if (kind === "winui") {
     const dotnet = Bun.which("dotnet")
@@ -57,11 +57,12 @@ function preparePair(cwd: string, kind: PairKind) {
 type WindowInfo = { windowId: string; dpi: number; secondary: boolean; contentWidth: number; contentHeight: number }
 type WindowState = {
   presses: number; text: string; top?: number; downs?: number; arrows?: number; slider?: number; edits?: number
+  shifted?: number; wheels?: number; moves?: number; ups?: number
 }
 
 export async function startPair(kind: PairKind = "native") {
   assert(["win32-x64", "darwin-arm64"].includes(`${process.platform}-${process.arch}`))
-  assert(kind === "native" || process.platform === "win32")
+  assert(kind === "native" || typeof kind === "object" || process.platform === "win32")
   const parent = join(tmpdir(), "opencode")
   mkdirSync(parent, { recursive: true })
   const cwd = mkdtempSync(join(parent, "computer-use-"))
@@ -92,7 +93,7 @@ export async function startPair(kind: PairKind = "native") {
     async close() {
       pair.stdin.end("quit\n")
       const [status] = await finished
-      assert.equal(status, 0, "测试窗口曾被激活或异常退出")
+      assert.equal(status, 0, "测试应用曾成为前台、窗口抢占焦点或测试程序异常退出")
     },
   }
 }

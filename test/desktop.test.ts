@@ -77,9 +77,13 @@ function data(result: Result) {
   return JSON.parse(typeof content === "string" ? content : (content[0] as { text: string }).text)
 }
 
-test("only window reads are registered; invalid and legacy requests stop before discovery", async () => {
+test("the desktop registry exposes two reads and six named background tools", async () => {
   const { call, tools, resolve } = fixture()
-  expect(Object.keys(tools).sort()).toEqual(["window_state", "windows"])
+  expect(Object.keys(tools).sort()).toEqual(["click", "key", "launch", "scroll", "set_value", "type", "window_state", "windows"])
+  for (const tool of Object.values(tools)) {
+    expect(tool.options).toMatchObject({ namespace: "desktop", codemode: true })
+    expect(tool.input).toMatchObject({ type: "object", additionalProperties: false })
+  }
   for (const input of [{}, { app: "" }, { app: 0 }, { app: "Pair", display: 0 }])
     expect(data(await call("windows", input)).code).toBe("invalid_arguments")
   for (const input of [
@@ -88,6 +92,44 @@ test("only window reads are registered; invalid and legacy requests stop before 
     { target: { ...target, extra: true } }, { target, dx: 1 }, { target, maxElements: 0 },
   ]) expect(data(await call("window_state", input)).code).toBe("invalid_arguments")
   expect(resolve).not.toHaveBeenCalled()
+})
+
+test("named tools reject operation overrides, ambiguous locations and unsupported input before authorization", async () => {
+  const { call, resolve, assert } = fixture()
+  const base = { target, snapshotId: "obs-test" }
+  const click = { ...base, elementToken }
+  for (const input of [
+    base, { ...base, x: 1 }, { ...click, y: 0 }, { ...click, x: 0, y: 0 }, { ...click, count: 2 },
+    { ...click, tool: "key", combo: "return" }, { ...click, mode: "foreground" }, { ...click, button: "middle" },
+    { ...click, delivery_mode: "foreground" }, { ...click, snapshotId: undefined },
+  ]) expect(data(await call("click", input)).code).toBe("invalid_arguments")
+  expect(data(await call("launch", { app: app.name, tool: "launch" })).code).toBe("invalid_arguments")
+  expect(data(await call("type", { ...base, x: 2, y: 2, text: "x" })).code).toBe("invalid_arguments")
+  expect(data(await call("key", { ...base, combo: "left" })).code).toBe("invalid_arguments")
+  expect(data(await call("scroll", { ...click, amount: 2, by: "page", direction: "down" })).code).toBe("invalid_arguments")
+  expect(resolve).not.toHaveBeenCalled()
+  expect(assert).not.toHaveBeenCalled()
+})
+
+test("reads, launch and all inputs use the same verified desktop permission and propagate rejection", async () => {
+  const { call, assert, verify, sessions } = fixture()
+  const denial = new Error("desktop denied")
+  assert.mockRejectedValue(denial)
+  const base = { target, snapshotId: "obs-test", elementToken }
+  const requests = {
+    windows: { app: app.pid }, window_state: { target }, launch: { app: app.appId },
+    click: base, type: { ...base, text: "字" }, set_value: { ...base, value: "8" },
+    key: { ...base, combo: "left" }, scroll: { ...base, amount: 1, by: "page", direction: "down" },
+  }
+  for (const [tool, input] of Object.entries(requests)) {
+    await expect(call(tool, input)).rejects.toBe(denial)
+    expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({
+      action: "desktop", resources: [app.appId], save: [app.appId],
+      metadata: expect.objectContaining({ tool: `desktop_${tool}`, mode: "background" }),
+    }))
+  }
+  expect(verify).not.toHaveBeenCalled()
+  expect(sessions).toHaveLength(0)
 })
 
 test("ambiguous, sensitive and forged identities do not prompt or read window content", async () => {
@@ -437,6 +479,8 @@ test("macOS insertion sends literal text to the addressed AX edit control", asyn
     return result
   } }, true)
   const { snapshotId } = data(await call("window_state", { target }))
+  const replace = await call("background", { tool: "set_value", target, snapshotId, elementToken, value: "替换" })
+  expect(data(replace)).toMatchObject({ code: "background_unavailable", route: "none" })
   await call("background", { tool: "type", target, snapshotId, elementToken, text: " 文字 " })
   expect(callTool).toHaveBeenCalledTimes(1)
   const [name, json] = callTool.mock.calls[0]
@@ -457,18 +501,23 @@ test("macOS maps the per-action delivery contract and discloses the Electron dra
   await dispatch({ tool: "set_value", elementToken, value: "579" })
   await dispatch({ tool: "key", elementToken, combo: "cmd+c" })
   await dispatch({ tool: "key", elementToken, combo: "return" })
-  await dispatch({ tool: "scroll", x: 4, y: 5, amount: 2, direction: "down", by: "line" })
-  await dispatch({ tool: "drag", fromX: 1, fromY: 2, toX: 40, toY: 50, durationMs: 420 })
+  await dispatch({ tool: "scroll", x: 4, y: 5, amount: 1, direction: "down", by: "line" })
+  for (const action of [
+    { tool: "click", x: 4, y: 5 },
+    { tool: "scroll", x: 4, y: 5, amount: 2, direction: "down", by: "line" },
+    { tool: "drag", fromX: 1, fromY: 2, toX: 40, toY: 50, durationMs: 420 },
+  ]) {
+    expect(await dispatch(action)).toMatchObject({ code: "background_unavailable", route: "none", effect: "refused" })
+  }
   expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({
     metadata: expect.objectContaining({ tool: "desktop_drag", electronDrag: expect.stringContaining("Inspector") }),
   }))
   const wire = callTool.mock.calls.map(([name, json]) => ({ name, ...JSON.parse(json) }))
-  expect(wire.map(x => x.name)).toEqual(["set_value", "hotkey", "press_key", "scroll", "drag"])
+  expect(wire.map(x => x.name)).toEqual(["set_value", "hotkey", "press_key", "scroll"])
   expect(wire[0].delivery_mode).toBeUndefined()
   expect(wire[1].keys).toEqual(["cmd", "c"])
   expect(wire[2].key).toBe("return")
-  expect(wire[3]).toMatchObject({ by: "line", amount: 2, x: 4, y: 5 })
-  expect(wire[4]).toMatchObject({ from_x: 1, from_y: 2, to_x: 40, to_y: 50, duration_ms: 420 })
+  expect(wire[3]).toMatchObject({ by: "line", amount: 1, x: 4, y: 5 })
   expect(wire.slice(1).every(x => x.delivery_mode === "background" && x.target.kind === "window")).toBe(true)
   const blocked = fixture({ callTool }, true, [mac.appId])
   blocked.resolve.mockResolvedValue([mac])
@@ -477,6 +526,26 @@ test("macOS maps the per-action delivery contract and discloses the Electron dra
   }))
   expect(result.code).toBe("background_unavailable")
   expect(blocked.assert).not.toHaveBeenCalled()
+})
+
+test("deferred native cleanup does not replace a cancellation with a Driver error", async () => {
+  const controller = new AbortController()
+  const { call, sessions } = fixture({
+    async callTool() {
+      controller.abort()
+      throw new DOMException("cancelled", "AbortError")
+    },
+    async endSession() {
+      throw { tag: "Tool", inner: { errorCode: "session_cleanup_pending" } }
+    },
+  }, true)
+  const { snapshotId } = data(await call("window_state", { target }))
+  const request = { tool: "click", target, snapshotId, elementToken }
+  const result = data(await call("background", request, "session-A", controller.signal))
+  expect(result).toMatchObject({ code: "cancelled", effect: "unverifiable" })
+  expect(data(await call("background", request)).code).toBe("stale_snapshot")
+  await call("window_state", { target })
+  expect(sessions).toHaveLength(2)
 })
 
 test("cancellation after dispatch is uncertain; the next caller waits for cleanup", async () => {

@@ -24,7 +24,7 @@ export type Snapshot = {
   started: string
   dpi?: number | null
   size?: { width: number; height: number }
-  tokens: Map<string, { role: string; password: boolean; disabled: boolean; emptyEdit: boolean; scrollable: boolean }>
+  tokens: Map<string, { role: string; password: boolean; disabled: boolean; emptyEdit: boolean; scrollable: boolean; web: boolean }>
   image?: { width: number; height: number; coordinateSpace: "window-image" }
 }
 
@@ -87,6 +87,7 @@ function projectTree(state: WindowStateOutput, limit: number) {
   let remaining = TREE_BYTES
   let count = 0
   const tokens: Snapshot["tokens"] = new Map()
+  const webElements = new Set<string>()
   function text(value?: string) {
     if (!value || value.length <= 2048) return value
     truncated = true
@@ -110,8 +111,10 @@ function projectTree(state: WindowStateOutput, limit: number) {
         break
       }
       result.push(item)
+      const web = item.role === "AXWebArea" || (item.parentIndex !== undefined && webElements.has(item.parentIndex))
+      if (web && item.elementIndex) webElements.add(item.elementIndex)
       if (control && item.elementToken) tokens.set(item.elementToken, {
-        role: control.role, password: !!control.isPassword, disabled: control.enabled === false,
+        role: control.role, password: !!control.isPassword, disabled: control.enabled === false, web,
         // Missing values can also mean the provider could not read the field.
         emptyEdit: control.role === "Edit" && control.isPassword === false && control.value === "",
         scrollable: control.actions?.includes("scroll") === true,
@@ -310,6 +313,8 @@ export class DesktopDriver {
       throw new DesktopError("system_permission_missing", "无法核对宿主与目标进程的完整性级别。")
     if (app.integrity != null && app.hostIntegrity != null && app.integrity > app.hostIntegrity)
       throw new DesktopError("background_uipi_blocked", "目标进程完整性级别高于宿主，停止后台输入。")
+    if (this.macPermissions && app.electron && action.tool === "click" && !action.elementToken)
+      throw new DesktopError("background_unavailable", "macOS Electron 后台像素点击可能改变窗口焦点，请使用控件令牌。")
     if (!this.macPermissions && action.tool === "click") {
       if (!app.windowClass)
         throw new DesktopError("background_unavailable", "无法核对目标窗口类，请重新构建 Windows helper。")
@@ -340,7 +345,10 @@ export class DesktopDriver {
     if (!session) return
     this.sessions.delete(id)
     session.snapshots.clear()
-    await this.client.endSession({ session: session.name })
+    await this.client.endSession({ session: session.name }).catch(error => {
+      // 0.76.2 defers cleanup to the last in-flight call. Keep the original cancellation result.
+      if (error.inner?.errorCode !== "session_cleanup_pending") throw error
+    })
   }
 
   async shutdown() {

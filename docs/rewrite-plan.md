@@ -1,6 +1,6 @@
 # OpenCode Computer Use 重写方案：后台优先的 macOS 与 Windows 桌面操作
 
-**状态：P0 + P1 真机验收中，P2 仅在独立测试窗口开发。** 当前只注册 `desktop_windows` 和 `desktop_window_state`。macOS 和 Windows 使用同一套工具，Cua Driver 是唯一的桌面操作引擎。重写时直接移除旧版实现和接口，不提供兼容层、版本切换或备用引擎。
+**状态：已注册 8 个工具，macOS 已通过后台操作服务验收，Windows 待补读写联测。** 两端共用 `desktop` 应用授权，提供窗口列表、窗口状态、启动、单击、插入、赋值、按键和滚动。平台限制见 [README](../README.md#使用)。Cua Driver 是唯一的桌面操作引擎。
 
 ## 1. 用户体验与核心决策
 
@@ -28,10 +28,33 @@
 
 **两端都要在真实 OpenCode 服务中验收。** 独立运行时能加载 SDK、系统前台 PID 不变、Driver 报告已投递，分别不足以证明插件能加载、用户打字不丢键、业务操作已完成。前台投递和执行中取消也需分别实测。
 
+### macOS 真机验收（2026-12-16）
+
+环境：macOS 27.2.1 arm64、OpenCode 2.5.1、Bun 1.3.11、Cua Driver 0.76.2。`test:desktop` 用隔离的真实 OpenCode 服务和本地模型桩，`test:background`、`test:electron` 和 `test:typing` 在独立 Bun 进程中调用已注册工具。
+
+- **Code Mode 读写联测通过。** 同一条 `desktop` 拒绝规则同时拦截窗口读取和点击。仅放行测试应用 `appId` 后，重载并在同一会话中调用六个后台工具：复用运行实例、令牌单击、中文插入、左方向键、滑块赋值和单次滚动。旧快照再次点击返回 `stale_snapshot`；应用只记录一次点击，B 窗 AX 与应用文本一致，A 窗未变。测试应用收到 5 次 AppKit 激活通知，未成为系统前台。
+- **只读服务通过。** `bun run test:desktop` 核对拒绝授权、Code Mode、AX 按钮、图片尺寸与中心色、重载后重新观察。A 在 2× 主屏为 `768×444`，B 在 1× 副屏为 `1280×203`；单屏 2× 也通过。直接启动的 AppKit 应用可能没有 `NSRunningApplication.launchDate`，helper 现用 `proc_pidinfo` 的进程启动时间复核身份。
+- **独立进程补测。** 两个具名会话串用快照返回 `stale_snapshot`，中断读取后能恢复观察，结束后 `listHostSessionsJson()` 计数为 0。隔离目录缺少 SDK 时返回 `driver_unavailable`，包含架构和版本。临时安装的测试应用按 Bundle ID 冷启动、再次调用分别返回 `started`、`reused`。
+- **计算器通过。** 从清零后的 `0` 开始，每次重新获取 AX 按钮令牌，依次输入 `123 + 456 =`。AX 和 `460×816` 窗口截图均显示 `579`，NSWorkspace 未报告计算器成为前台。
+- **AppKit 后台操作。** `bun run test:background` 验证 B 窗令牌及像素点击、缩放后旧快照失效、中文插入、Shift+左方向键与普通左方向键、单次滚动、滑块 `10 → 76`，A 窗状态未变。上游会[为后台 AXPress 设置应用内键窗口](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs#L2302-L2326)。`applicationDidBecomeActive` 单独计数；若回调时 NSWorkspace 的前台 PID 属于测试应用，或 NSWorkspace 报告该应用成为前台，即使随后恢复也判失败。
+- **真实并行打字。** `bun run test:typing` 在独立[前台编辑器](../test/desktop/Typing.swift)中手打 `1234567890`，持续 30 秒。68 次数字按键与 68 个字符逐字一致，序列无断点，其中 53 次按键落在后台动作调用期间。751 次采样未发现前台或编辑焦点丢失、鼠标位移、测试窗口置前；没有窗口或应用失焦通知。[后台测试](../test/desktop/typing.ts)读取 B 窗 AX 和截图 29 次，令牌点击 5 次、像素点击 4 次、中文插入 4 次、Shift+左和普通左方向键各 4 次、滚动和滑块赋值各 4 次，全部经应用回读，A 窗状态未变。每种动作都与打字有重叠。原测试因 AppKit 内部激活通知退出码为 1；按实际前台干扰标准复核本次记录，结果通过。未测试已拦截的拖拽和原生单行文本替换。
+- **Electron 45.7.0 arm64。** `bun run test:electron` 分开放置 A、B，核对 B 的 AX 与 `720×488` 截图。列表实际滚动，中文赋值和按钮令牌点击各触发一次，A 窗和焦点未变；网页插入、自绘区滚动被拒绝。单独实测像素点击产生 `focus`，已在插件投递前拦截。A 完全遮挡 B 时，列表滚动被拒绝；拖拽返回 `electron_main_process_unavailable`，但页面已收到按下和一次移动，不能按未投递处理。
+
+**执行中取消。** 以下是加限制前的真机记录。外层 Promise 已结束时，原生工作仍可能继续：
+
+| 路径 | 中断与回读 | 当前内部入口 |
+|---|---|---|
+| AppKit 和 Electron 拖拽 | 800 ms、6 步，第一次移动后取消，最终各收到 6 次移动和松开 | 拒绝后台拖拽 |
+| AppKit 连击、连续滚动 | 首次点击后取消仍有下一次；首个滚轮事件后取消，最终收到全部 10 次 | 只允许单击、`amount:1` |
+| 原生单行 `set_value` | 第 1 个汉字时取消，调用返回时为 1 字，之后达到 100 字 | `AXTextField` 仅在快照能确认 `AXWebArea` 祖先时允许赋值，滑块可用 |
+| AppKit `type_text`、组合键 | 观察到插入 30,000 字后取消，内容完整保留；收到 Shift+左方向键时取消，下一次普通左方向键不带 Shift | 返回 `cancelled`、`unverifiable`；重新观察 |
+
+取消时 SDK 可能返回 `session_cleanup_pending`，表示最后一个执行中调用结束后由 SDK 清理。实测会话从 `ending` 变为 0 个，插件保留原取消结果，其他清理错误仍上报。
+
 ### 可复现验收与 P2 限制（2026-12-15）
 
-- [只读服务验收](../test/desktop/accept.ts)：本机 Windows 11 单屏 96 DPI，`bun run test:desktop` 从模型收到的实际图片核对中心色、尺寸和窗口控件。A 为绿色 `384×220`，B 为蓝色 `1279×201`，重载后再读 A。macOS 服务、Retina、Windows 混合 DPI 及副屏仍需真机运行。
-- [内部后台动作验收](../test/desktop/background.ts)：`bun run test:background` 依次复用独立的 [WinForms](../test/desktop/WindowPair.cs) 和 [WPF](../test/desktop/WpfPair.cs) 双窗口实例；`bun run test:background --winui` 使用 [.NET 10 与 WinUI 3](../test/desktop/winui/WinUiPair.csproj) 单独验收。三组都按标签定位 B 窗按钮，令牌点击回调只触发一次，中文赋值经 UIA 和应用回读一致。A 窗状态未变，测试窗口未收到激活事件。真实用户并行输入、系统计算器与 [macOS AppKit](../test/desktop/WindowPair.swift) 尚待验收。
+- [只读服务验收](../test/desktop/accept.ts)：本机 Windows 11 单屏 96 DPI，`bun run test:desktop` 从模型收到的实际图片核对中心色、尺寸和窗口控件。A 为绿色 `384×220`，B 为蓝色 `1279×201`，重载后再读 A。Windows 混合 DPI 及副屏仍需真机运行。
+- [内部后台动作验收](../test/desktop/background.ts)：`bun run test:background` 依次复用独立的 [WinForms](../test/desktop/WindowPair.cs) 和 [WPF](../test/desktop/WpfPair.cs) 双窗口实例；`bun run test:background --winui` 使用 [.NET 10 与 WinUI 3](../test/desktop/winui/WinUiPair.csproj) 单独验收。三组都按标签定位 B 窗按钮，令牌点击回调只触发一次，中文赋值经 UIA 和应用回读一致。A 窗状态未变，测试窗口未收到激活事件。Windows 真实用户并行输入和系统计算器尚待验收。
 - **窗口与控件：** WinForms 依次读取 B、A 两张不同尺寸的图像后，使用 B 的像素坐标再次点击 B 按钮；缩小 B 窗后，旧快照返回 `stale_snapshot`。指定编辑框收到一次左方向键。WPF 和 WinUI 3 的滑块都由 10 变为 76；Driver 对这两种窗口的文本和滑块赋值均返回 `unverifiable`，实际效果由应用回读证实。
 - **组合键：** `ctrl+a` 在 WinForms 被 Driver 拒绝。在 [WinUI 3](../test/desktop/winui/WinUiPair.cs) 中给 `Edit-B` 令牌发送同一组合键，`Action-B` 的按钮回调计数却从 0 变成 1。0.76.2 的 [Windows hotkey](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/hotkey.rs#L306-L329) 按整个窗口查找快捷键，无法限定到指定控件。插件在投递前拒绝 Windows 后台组合键，回归验证 `Ctrl+A` 不再触发按钮。
 - **中键：** 在 Windows 上直接向 WinForms 按钮发送一次像素中键点击，Driver 走 [UIA Invoke](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs#L1393-L1406)，触发了普通按钮回调。内部入口在投递前拒绝 Windows 后台中键点击。
@@ -48,7 +71,7 @@
 - **翻页：** 收到第一次 `WM_VSCROLL` 后取消。请求一页时首行索引为 7，未激活；请求三页时仍收到后两次滚动，首行索引为 21，窗口被激活。Windows 后台拒绝一次多页。
 - **文本插入：** 直接调用 `type_text`，可写编辑框一次收到 `WM_SETTEXT`，30,000 个字符已生效。只读框和可写框都报告 `Edit`、`enabled:true`、`isPassword:false`、`actions:["set_value"]`。只读框实际进入 [WM_CHAR 回退](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L594-L663)，256 条消息中有 240 条在 Promise 中断且测试窗口收到中断通知后才到达。即使控件树明确给出空值也无法排除这条路径，暂不开放 Windows 后台插入。
 - **显式赋值：** `test:background` 在 B 窗口的 `TextChanged` 回调中暂停 `EM_REPLACESEL` 的返回。此时取消 30,000 个汉字的 `set_value`，插件报告 `cancelled`、`unverifiable`。应用只记录一次修改，内容完整保留；旧快照失效，随后可重新观察。
-- **拖拽取消：** 在临时 WinForms 窗口上直接调用 0.76.2 的 `drag`，800 ms、20 步。第 7 次移动后中断，Promise 立即抛出 `AbortError`，但窗口仍收到其余 13 次移动及松开事件。因此 Windows 后台拖拽在投递前拒绝。macOS 仅做参数映射测试，仍需单独验证取消。
+- **拖拽取消：** 在临时 WinForms 窗口上直接调用 0.76.2 的 `drag`，800 ms、20 步。第 7 次移动后中断，Promise 立即抛出 `AbortError`，但窗口仍收到其余 13 次移动及松开事件。因此 Windows 后台拖拽在投递前拒绝。
 
 ## 3. 架构与职责
 
@@ -90,7 +113,7 @@ OpenCode / Code Mode → desktop_* 工具
 
 ## 4. 工具设计
 
-两端在 `desktop` 命名空间注册同一套 **10 个工具**。窗口控件树和窗口截图共用 `desktop_window_state`，主屏截图独立授权。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
+两端在 `desktop` 命名空间规划 **10 个工具**，当前开放其中 8 个。`desktop_drag` 因取消后仍继续投递而未注册；`desktop_screenshot` 和显式前台模式属于 P3。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
 
 ### 4.1 应用与窗口
 
@@ -111,16 +134,16 @@ OpenCode / Code Mode → desktop_* 工具
 
 | 工具 | 主要参数（另需窗口和快照） | 语义与路由 |
 |---|---|---|
-| `desktop_click` | `elementToken` 或 `x,y`，可选 `button,count,modifiers` | 优先控件动作；像素点击使用窗口截图。带修饰键的点击仅开放已验证的前台组合 |
-| `desktop_type` | `text`，可选 `elementToken` 或 `x,y` | 用 `type_text` 向明确的编辑位置插入文字。无法确定位置时拒绝，不把插入变成覆盖或追加 |
+| `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；像素点击使用窗口截图 |
+| `desktop_type` | `text,elementToken` | 仅 macOS，向明确的编辑位置插入文字。无法确定位置时拒绝，不把插入变成覆盖或追加 |
 | `desktop_set_value` | `elementToken,value` | 仅后台，显式替换控件值。区分值已写入与业务已提交 |
-| `desktop_key` | `combo`，可选 `elementToken` | 按平台解析键名，映射 `press_key` 或 `hotkey`。例如 macOS `cmd+c`、Windows `ctrl+c`，不静默互换修饰键 |
-| `desktop_scroll` | `direction,amount,by`，定位用 `elementToken` 或 `x,y` | 前后台都按行或页滚动（`by:"line"` 或 `"page"`） |
+| `desktop_key` | `combo,elementToken` | macOS 支持单键及组合键，Windows 仅支持单键 |
+| `desktop_scroll` | `direction,amount:1,by`，定位用 `elementToken` 或 `x,y` | macOS 按行或页滚动；Windows 仅支持对可滚动控件令牌翻一页 |
 | `desktop_drag` | `fromX,fromY,toX,toY`，可选 `durationMs,button,modifiers` | 两端点来自同一窗口截图。带修饰键的拖拽只开放已验证的前台组合；不支持跨窗口或跨应用拖放 |
 
-所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。点击、拖拽、输入、按键和滚动可显式选择 `mode:"foreground"`。两种投递方式使用相同的窗口定位参数，均不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
+所有输入都要求 `target` 和 `snapshotId`，当前 `mode` 仅可省略或设为 `"background"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
 
-`desktop_type` 和 `desktop_key` 省略定位信息时必须能确认窗口内的焦点。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
+`desktop_type` 和 `desktop_key` 必须提供控件令牌。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
 
 ### 4.3 目标与坐标
 
@@ -157,7 +180,7 @@ desktop_window_state(target, includeScreenshot=true) → 核对显示值和截�
 
 Windows 从 `desktop_windows(app="计算器")` 选择已打开的计算器（名称以本机为准），后续步骤相同。布局改变、令牌失效或结果不明确时重新观察。成功的依据是显示值 `579`，不是点击调用返回成功。
 
-**Windows 前台滚动。** 假设选定的 Electron 窗口拒绝后台滚动，且确认没有投递。用户同意前台操作并将该窗口置前后，重新从窗口截图定位，再单独发起前台调用：
+**Windows 前台滚动（P3 规划）。** 假设选定的 Electron 窗口拒绝后台滚动，且确认没有投递。用户同意前台操作并将该窗口置前后，重新从窗口截图定位，再单独发起前台调用：
 
 ```text
 desktop_window_state(target, includeScreenshot=true) → 取得新 snapshotId 和窗口图中的 x,y
@@ -181,7 +204,7 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 
 ### 5.2 授权与前台接管
 
-沿用 [OpenCode V2 的 `ctx.permission.assert`](https://opencode.ai/docs/build/plugins/server#permissions)。权限元数据展示动作、应用和模式；macOS Electron 后台拖拽涉及主进程脚本时明确标注，允许按应用关闭该能力。窗口标题、控件树和图像均在相应授权后读取。
+沿用 [OpenCode V2 的 `ctx.permission.assert`](https://opencode.ai/docs/build/plugins/server#permissions)。每次调用都按 `desktop` 和已核实的 `appId` 检查同一份应用授权，先前保存的规则也覆盖后台操作。权限元数据展示动作、应用和模式。窗口标题、控件树和图像均在授权后读取。下表的前台和主屏权限属于 P3。
 
 | 操作 | 需要的权限 | 调用约束 |
 |---|---|---|
@@ -213,7 +236,7 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 
 动作返回 `mode`、`target`、`effect`、`route`，按需附 `evidence`、`committed`、`code`、`reason` 和 `next`。类型化 `click()` 直接返回 `ActionResult`，拒绝时抛出 `DriverError.Tool`；`callTool()` 返回的 `ToolResult` 则需检查 `isError` 和结构化结果。映射时保留判断所需的字段，不重复打印整个 SDK 响应或截图 Base64。
 
-内部 P2 在将输入交给 SDK 时消耗该窗口的快照。即使 Driver 返回拒绝，也要重新观察才能发起下一次输入。若 Driver 报告 `partial`、`mismatch`、`no_drop`、`suspected_noop` 等效果，保留在 `driverEffect`，对外按 `unverifiable` 处理；只有 `background_unavailable` 错误码、没有明确拒绝证据时同样要求先回读。
+插件在将输入交给 SDK 时消耗该窗口的快照。即使 Driver 返回拒绝，也要重新观察才能发起下一次输入。若 Driver 报告 `partial`、`mismatch`、`no_drop`、`suspected_noop` 等效果，保留在 `driverEffect`，对外按 `unverifiable` 处理；只有 `background_unavailable` 错误码、没有明确拒绝证据时同样要求先回读。
 
 | 情况 | 结果或错误码 | 后续行为 |
 |---|---|---|
@@ -270,7 +293,7 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 | 真实宿主 | 两端 `bun install`，macOS `./build.sh`、Windows `.\build.ps1`，各自完成 OpenCode 服务加载、Code Mode 调用、卸载和重载；缺少原生依赖时能识别故障 |
 | 应用身份与启动 | macOS 核对 Bundle ID；Windows 区分同名不同路径的程序和同包不同 AUMID。经典应用无法获得前台锁时不启动，打包应用冷启动受限时提示用户打开 |
 | 计算器 | 两端从 0 输入 `123 + 456 =`，AX 或 UIA 与窗口截图均为 `579`，前台应用未切到计算器 |
-| 真实并行输入 | 用户在前台编辑器连续输入已知文本，后台执行点击、输入和拖拽。前台内容无丢字、串字，鼠标未被移走，无意外置前或桌面切换 |
+| 真实并行输入 | 用户在前台编辑器连续输入已知文本，后台执行受支持的动作。前台内容无丢字、串字或乱序，焦点不丢失，鼠标不移动，无意外置前或桌面切换。AppKit 内部激活通知仅记录 |
 | 原生控件 | macOS AppKit、Windows Win32 / WPF 和 WinUI 3 验证中文插入与替换、滑块、列表和自绘区域；非空文本插入不误覆盖或追加；不支持的路径给出原因 |
 | macOS Electron | 普通列表可滚动；允许 Inspector 的画布拖拽记录 6 次 `buttons=1`，圆点到目标位置。禁用 Inspector 或 Canvas 滚轮不支持时明确拒绝 |
 | Windows Electron | 验证 UIA 点击、被遮挡窗口、文本、组合键、滚动和拖拽；记录实际效果或明确拒绝。后台拒绝后无前台输入，另行授权后验证前台路径 |
@@ -282,4 +305,4 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 | 单一执行引擎 | 两端各注册第 4 节的 10 个工具，无别名或版本开关。平台 helper 不含截图、读树或输入命令。移除 Driver 依赖后，任何桌面调用均无法执行 |
 | 参数约束 | 缺少目标或快照的输入、数字显示器序号和 `dx,dy` 滚动均在投递前拒绝，不推断当前焦点或自动换算 |
 
-**首个可交付里程碑是 P0 + P1。** P2 可在独立测试程序内并行开发。先让真实 OpenCode 插件在两端稳定获得目标窗口、控件树和截图，再注册改变应用状态的工具。窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮留待基础版本验收后评估。
+**后续验收：** 在 Windows 上补齐已注册工具的真实服务读写、混合 DPI、副屏和并行打字验收。窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮留待基础版本验收后评估。

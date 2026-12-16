@@ -1,4 +1,4 @@
-// No OpenCode tool is registered for inputs. Use the internal P2 executor and an isolated native app.
+// Exercise the registered tools against an isolated native app.
 import assert from "node:assert/strict"
 import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
 import { createDesktop } from "../../src/desktop"
@@ -39,12 +39,12 @@ async function exercise(kind: "native" | "wpf" | "winui") {
     }
     return { snapshotId: state.snapshotId, token, image: state.image, elements: state.elements }
   }
-  async function act(request: object, signal = call.signal) {
-    const result = await desktop.background(request, { ...call, signal })
+  async function act({ tool, ...input }: { tool: string; [key: string]: unknown }, signal = call.signal) {
+    const result = await tools[tool].execute(input, { ...call, signal })
     assert(typeof result.content === "string")
     return JSON.parse(result.content)
   }
-  async function send(request: object) {
+  async function send(request: { tool: string; [key: string]: unknown }) {
     const result = await act({ target, ...request })
     assert.deepEqual(result.target, target)
     assert.equal(result.mode, "background")
@@ -75,17 +75,33 @@ async function exercise(kind: "native" | "wpf" | "winui") {
       await observe(true, "A")
       if (windows) {
         const middle = await act({ tool: "click", target, snapshotId, x, y, button: "middle" })
-        assert.equal(middle.code, "background_unavailable")
-        for (const count of [2, 3]) {
-          const multi = await act({ tool: "click", target, snapshotId, x, y, count })
-          assert.equal(multi.code, "background_unavailable")
-          assert.equal(multi.route, "none")
-        }
-        assert.equal((await pair.state()).B.presses, 1)
+        assert.equal(middle.code, "invalid_arguments")
       }
+      for (const count of [2, 3]) {
+        const multi = await act({ tool: "click", target, snapshotId, x, y, count })
+        assert.equal(multi.code, "invalid_arguments")
+      }
+      assert.equal((await pair.state()).B.presses, 1)
       await send({ tool: "click", snapshotId, x, y })
       assert.equal((await pair.state()).B.presses, 2)
       console.log(`PASS ${image.width}×${image.height} 窗口像素点击`)
+      if (!windows) {
+        const { image, snapshotId } = await observe(true)
+        const padScale = image.width / pair.ids.B.contentWidth
+        const x = Math.round(200 * padScale)
+        const y = Math.round(image.height - 35 * padScale)
+        const scroll = { tool: "scroll", snapshotId, x, y, direction: "down", by: "line" }
+        assert.equal(tools.drag, undefined)
+        assert.equal((await act({ target, ...scroll, amount: 10 })).code, "invalid_arguments")
+        const pad = (await pair.state()).B
+        assert.equal(pad.downs, 0)
+        assert.equal(pad.moves, 0)
+        assert.equal(pad.ups, 0)
+        assert.equal(pad.wheels, 0)
+        await send({ ...scroll, amount: 1 })
+        assert.equal((await pair.state()).B.wheels, 1)
+        console.log("PASS AppKit 单次滚动；拒绝多次滚动和拖拽，无拖拽事件")
+      }
       const beforeResize = await observe(true)
       await pair.state("resize")
       const stale = await act({ tool: "click", target, snapshotId: beforeResize.snapshotId, x, y })
@@ -95,22 +111,35 @@ async function exercise(kind: "native" | "wpf" | "winui") {
     }
 
     const role = windows ? "Edit" : "AXTextField"
+    const value = windows ? "后台编辑 579" : "中文插入"
     if (!windows) {
       const empty = await observe()
-      const text = "中文插入"
-      await send({ tool: "type", snapshotId: empty.snapshotId, elementToken: empty.token(role), text })
-      assert.equal((await pair.state()).B.text, text)
-      console.log("PASS AppKit 中文插入")
+      const edit = { snapshotId: empty.snapshotId, elementToken: empty.token(role) }
+      const replace = await act({ target, ...edit, tool: "set_value", value: "文".repeat(100) })
+      assert.equal(replace.code, "background_unavailable")
+      assert.equal(replace.route, "none")
+      assert.equal((await pair.state()).B.text, "")
+      await send({ tool: "type", ...edit, text: value })
+      for (const combo of ["shift+left", "left"]) {
+        const state = await observe()
+        await send({ tool: "key", snapshotId: state.snapshotId, elementToken: state.token(role), combo })
+      }
+      const { B } = await pair.state()
+      assert.equal(B.text, value)
+      assert.equal(B.arrows, 2)
+      assert.equal(B.shifted, 1)
+      console.log("PASS AppKit 拒绝逐字替换，中文插入、Shift+左方向键及普通左方向键回读")
+    } else {
+      const field = await observe()
+      const write = await send({ tool: "set_value", snapshotId: field.snapshotId, elementToken: field.token(role), value })
+      console.log(`中文赋值结果：${write.effect}`)
     }
-    const field = await observe()
-    const value = "后台编辑 579"
-    const write = await send({ tool: "set_value", snapshotId: field.snapshotId, elementToken: field.token(role), value })
     const updated = await observe()
     assert(updated.elements.some((e: { role: string; value?: string }) => e.role === role && e.value === value))
     assert.equal((await pair.state()).B.text, value)
-    console.log(`PASS 中文赋值、控件树与应用回读一致 (${write.effect})`)
+    console.log("PASS 中文文本、控件树与应用回读一致")
 
-    if (kind === "wpf" || kind === "winui") {
+    if (!windows || kind === "wpf" || kind === "winui") {
       if (kind === "winui") {
         const combo = await act({
           tool: "key", target, snapshotId: updated.snapshotId, elementToken: updated.token(role, "Edit-B"), combo: "ctrl+a",
@@ -122,7 +151,8 @@ async function exercise(kind: "native" | "wpf" | "winui") {
       }
       assert.equal(initial.B.slider, 10)
       const slider = await send({
-        tool: "set_value", snapshotId: updated.snapshotId, elementToken: updated.token("Slider", "Slider-B"), value: "76",
+        tool: "set_value", snapshotId: updated.snapshotId,
+        elementToken: windows ? updated.token("Slider", "Slider-B") : updated.token("AXSlider"), value: "76",
       })
       assert.equal((await pair.state()).B.slider, 76)
       console.log(`PASS ${kind} 滑块应用回读 10 → 76 (${slider.effect})`)
@@ -139,13 +169,11 @@ async function exercise(kind: "native" | "wpf" | "winui") {
       const scroll = { tool: "scroll", snapshotId: list.snapshotId, elementToken: list.token("List"), direction: "down", amount: 1 }
       assert.equal((await act({ target, ...scroll, by: "line" })).code, "background_unavailable")
       const multi = await act({ target, ...scroll, by: "page", amount: 3 })
-      assert.equal(multi.code, "background_unavailable")
-      assert.equal(multi.route, "none")
+      assert.equal(multi.code, "invalid_arguments")
       assert.equal((await pair.state()).B.top, 0)
       await send({ ...scroll, by: "page" })
       const frame = await observe(true)
-      const drag = await act({ tool: "drag", target, snapshotId: frame.snapshotId, fromX: 200, fromY: 100, toX: 300, toY: 100 })
-      assert.equal(drag.code, "background_unavailable")
+      assert.equal(tools.drag, undefined)
       const { B } = await pair.state()
       assert(B.top! > 0)
       assert.equal(B.downs, 0)
