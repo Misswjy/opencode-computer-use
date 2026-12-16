@@ -1,4 +1,4 @@
-# AI 安装指南：opencode-computer-use v0.1.0
+# AI 安装指南：opencode-computer-use v0.2.0
 
 当用户要求安装时，按以下步骤在**运行 OpenCode V2 服务的 Mac** 上完成安装、合并配置并验证。默认安装到当前用户；如果用户指定仅当前项目，只修改该项目的配置。当前发布版本只支持 macOS Apple Silicon。
 
@@ -25,11 +25,11 @@ opencode --version
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.1.0-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.1.0/opencode-computer-use-0.1.0-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.2.0/opencode-computer-use-0.2.0-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
-  node -e 'const p = require("./package.json"); if (p.name !== "opencode-computer-use" || p.version !== "0.1.0") throw Error("Unexpected plugin package")'
+  node -e 'const p = require("./package.json"); if (p.name !== "opencode-computer-use" || p.version !== "0.2.0") throw Error("Unexpected plugin package")'
   ./build.sh
   ./bin/cua-helper status
   node -p 'require("node:url").pathToFileURL(process.cwd()).href'
@@ -44,7 +44,7 @@ opencode --version
 
 ```json
 {
-  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.1.0-npm/node_modules/opencode-computer-use"],
+  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm/node_modules/opencode-computer-use"],
   "permissions": [
     { "action": "desktop", "resource": "*", "effect": "ask" },
     { "action": "desktop_foreground", "resource": "*", "effect": "ask" },
@@ -61,7 +61,7 @@ opencode --version
 插件目录附带 `skills/computer-use/SKILL.md`，用于约束“控件树优先、必要时截图、操作后回读”的工作流。全局安装复制到 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/computer-use`；仅项目安装则复制到项目 `.opencode/skills/computer-use`。先检查目标是否已有同名技能：内容相同则跳过；不同则向用户说明差异，确认后再更新，不要覆盖用户自定义版本。
 
 ```sh
-plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.1.0-npm/node_modules/opencode-computer-use"
+plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm/node_modules/opencode-computer-use"
 skills_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
 mkdir -p "$skills_dir"
 cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"

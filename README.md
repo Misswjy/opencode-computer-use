@@ -23,9 +23,9 @@
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.1.0-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.1.0/opencode-computer-use-0.1.0-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.2.0/opencode-computer-use-0.2.0-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
   ./build.sh
   ./bin/cua-helper status
@@ -37,7 +37,7 @@
 
 也可[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)，按[手动安装指南](./docs/macos.md)使用 Bun 锁定依赖。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
 
-设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。Cua Driver 是唯一执行引擎，旧版工具接口已移除。
+设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，macOS 微信前台逐字输入由 Swift helper 执行。
 
 ## 从仓库构建
 

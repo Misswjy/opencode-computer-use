@@ -1,7 +1,7 @@
 {
   "name": "opencode-computer-use",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Window-scoped computer use for OpenCode on macOS and Windows, powered by Cua Driver.",
   "license": "MIT",
   "type": "module",
