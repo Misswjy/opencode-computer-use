@@ -58,6 +58,7 @@ const macTypeInput = typeInput.extend({
 })
 const valueInput = z.strictObject({ ...common, elementToken, value: text })
 const keyInput = z.strictObject({ ...interactive, elementToken, combo: name })
+const macKeyInput = keyInput.extend({ elementToken: elementToken.optional() })
 const scrollInput = z.strictObject({
   ...interactive, ...location, direction: z.enum(["up", "down", "left", "right"]),
   amount: z.literal(1), by: z.enum(["line", "page"]),
@@ -83,7 +84,7 @@ const actionTools = {
   },
   key: {
     input: keyInput,
-    description: "向指定控件发送一次按键，如 left、return。macOS 可用 shift+left 等组合键，修饰键为 cmd、ctrl、shift、option；Windows 仅支持单键。",
+    description: "向指定控件发送一次按键，如 left、return。macOS 可用 shift+left 等组合键，修饰键为 cmd、ctrl、shift、option；省略 elementToken 时向指定窗口发送窗口级按键或快捷键。Windows 仅支持单键且必须提供控件令牌。",
   },
   scroll: {
     input: scrollInput,
@@ -149,9 +150,12 @@ function createDesktopMutex() {
 
 type Permission = Pick<Plugin.Context["permission"], "assert">
 type Call = Pick<ToolContext, "signal" | "sessionID" | "id" | "messageID" | "agent">
+type Platform = Pick<typeof helper, "installed" | "resolve" | "verify"> & {
+  activate?: (app: App, windowId: string, signal: AbortSignal) => Promise<unknown>
+}
 
 export function createDesktop(
-  permission: Permission, driver: DesktopDriver | DesktopError, platform = helper,
+  permission: Permission, driver: DesktopDriver | DesktopError, platform: Platform = helper,
   disabledElectronDragApps: readonly string[] = [], activity?: Activity,
 ) {
   const withDesktopLock = createDesktopMutex()
@@ -280,10 +284,18 @@ export function createDesktop(
           return launch(client, call.sessionID, app, apps, signal)
         }
         if (mode === "foreground") await activity?.begin(call.sessionID, mode)
-        const verified = await platform.verify(apps, target?.windowId, signal)
+        let verified = await platform.verify(apps, target?.windowId, signal)
         checkCancelled(signal)
         if (mode === "background" && target) await activity?.begin(call.sessionID, mode)
-        if (action) return client.input(call.sessionID, verified[0], action, signal)
+        const activate = action && mode === "foreground" && target && platform.activate
+          ? async () => {
+              await platform.activate!(verified[0], target.windowId, signal)
+              verified = await platform.verify(apps, target?.windowId, signal)
+              checkCancelled(signal)
+              return verified[0]
+            }
+          : undefined
+        if (action) return client.input(call.sessionID, verified[0], action, signal, activate)
         return "target" in request
           ? client.windowState(call.sessionID, verified[0], request, signal)
           : client.windows(call.sessionID, verified, signal)
@@ -293,6 +305,13 @@ export function createDesktop(
       await activity?.end(call.sessionID)
       if (signal.aborted && (error as Error).name === "AbortError") error = new DesktopError("cancelled", "桌面操作已取消。")
       if (!(error instanceof DesktopError)) throw error
+      const next = error.code === "target_focus_unconfirmed"
+        ? "停止输入：请用户手动点击目标窗口或输入框，确认焦点后再继续，不要自动重放或连续截图。"
+        : error.code === "window_not_visible"
+          ? "请重新列出窗口；若目标窗口仍是 visible:false，请用户先手动显示窗口，再继续观察。"
+          : error.code === "window_geometry_unavailable"
+            ? "请停止输入并请用户把窗口移回屏幕或显示窗口，然后重新观察；不要重复重试或连续截图。"
+            : undefined
       return { content: JSON.stringify({
         ...(action && { target: action.target, mode: action.mode ?? "background", effect: "refused", route: "none" }),
         ...(launchId && { appId: launchId, mode: "background" }),
@@ -300,6 +319,7 @@ export function createDesktop(
           effect: "unverifiable", next: "请先列出该应用的窗口核实启动结果，不要自动重启。",
         }),
         code: error.code, reason: error.message,
+        ...(next && { next }),
       }) }
     }
   }
@@ -342,10 +362,11 @@ export function createDesktop(
         const supportsForeground = tool !== "set_value" && tool !== "launch"
         const schema = mac && tool === "click" ? macClickInput
           : mac && tool === "type" ? macTypeInput
+          : mac && tool === "key" ? macKeyInput
           : supportsForeground && !mac ? definition.input.extend({ mode: common.mode }) : definition.input
         editor.add({
           name: tool, options, description: definition.description + (mac && supportsForeground
-            ? " 默认后台。仅用户同意接管且目标窗口已置前并重新观察为 focused:true 时，显式传 mode:foreground。" : ""),
+            ? " 默认后台。用户同意接管并授予前台授权后，显式传 mode:\"foreground\"；投递前会置前并复核目标窗口焦点，失败则停止。" : ""),
           input: {
             ...z.toJSONSchema(schema, { target: "draft-7" }),
             ...(mac && tool === "click" && {

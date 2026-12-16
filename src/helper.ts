@@ -20,6 +20,7 @@ const running = identity.extend({
   pid: z.int().positive(),
   started: z.string().min(1),
   focused: z.boolean().optional(),
+  windowFound: z.boolean().optional(),
   integrity: z.int().nullish(),
   hostIntegrity: z.int().nullish(),
   dpi: z.number().positive().nullish(),
@@ -114,8 +115,19 @@ export const helper = {
       before => before.pid === app.pid && before.appId === app.appId && before.started === app.started,
     ))
     if (!verified.length) throw new DesktopError("target_changed", "进程已更换或窗口不再属于目标应用，请重新列出窗口。")
+    if (windowId && verified.some(app => app.windowFound === false))
+      throw new DesktopError("window_not_visible", "目标窗口已隐藏、最小化或不在当前屏幕。请重新列出窗口；若仍是 visible:false，请用户先手动显示窗口，再继续观察。")
     if (verified.some(app => app.integrity === null))
       throw new DesktopError("system_permission_missing", "Windows 拒绝读取目标进程的完整性级别。")
     return verified
+  },
+
+  async activate(app: App, windowId: string, signal: AbortSignal) {
+    const current = z.array(running).parse(await run(["activate", String(app.pid), windowId], signal))
+    const target = current.find(item =>
+      item.pid === app.pid && item.appId === app.appId && item.started === app.started && item.focused === true)
+    if (!target)
+      throw new DesktopError("target_focus_unconfirmed", "无法确认目标窗口已置前并聚焦，请用户手动点击目标窗口标题栏后再继续。")
+    return target
   },
 }

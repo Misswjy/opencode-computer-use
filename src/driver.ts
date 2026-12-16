@@ -261,10 +261,14 @@ export class DesktopDriver {
         })
       }
     }
+    const hidden = windows.filter(win => !win.visible || win.minimized)
     return { content: JSON.stringify({
       windows, launch,
       ...((launch || !windows.length) && { appId: apps[0].appId }),
       ...(!windows.length && { code: "window_not_ready", reason: "应用暂无可用窗口。" }),
+      ...(hidden.length > 0 && {
+        hint: "存在隐藏或最小化窗口：优先选择 visible:true 且 minimized:false 的窗口；不要对 visible:false 的窗口反复重试。若没有可用可见窗口，请用户先手动显示窗口。",
+      }),
     }) }
   }
 
@@ -326,19 +330,13 @@ export class DesktopDriver {
     throw new DesktopError("stale_snapshot", "窗口快照已失效，请重新观察该窗口。")
   }
 
-  async input(id: string, app: App, action: InputAction, signal: AbortSignal) {
+  async input(id: string, app: App, action: InputAction, signal: AbortSignal, activate?: () => Promise<App>) {
     checkCancelled(signal)
     const { target, snapshotId, mode = "background" } = action
     const snapshot = this.snapshot(id, app, target.windowId, snapshotId)
     const session = this.sessions.get(id)!
     if (this.macPermissions && !this.macPermissions().accessibility)
       throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少辅助功能权限。")
-    if (mode === "foreground" && (!this.macOS || !snapshot.focused || !app.focused)) {
-      session.snapshots.delete(windowKey(app.pid, target.windowId))
-      throw new DesktopError("target_focus_unconfirmed", "请用户手动点击目标窗口，再重新观察并确认 focused 为 true。后台操作刚结束时，应用自行置前可能被系统或 Driver 撤回。")
-    }
-    if (!app.windowSize || !snapshot.size || app.dpi == null)
-      throw new DesktopError("stale_snapshot", "无法核对窗口尺寸与 DPI，请重新观察。")
     if (!this.macPermissions && (app.hostIntegrity == null || app.integrity == null))
       throw new DesktopError("system_permission_missing", "无法核对宿主与目标进程的完整性级别。")
     if (app.integrity != null && app.hostIntegrity != null && app.integrity > app.hostIntegrity)
@@ -353,6 +351,9 @@ export class DesktopDriver {
         throw new DesktopError("background_unavailable", "Windows Driver 0.76.2 后台点击 Chromium 窗口可能改变焦点。")
     }
     const call = inputCall(action, snapshot, session.name, !!this.macPermissions)
+    // The WeChat Unicode helper uses focused window-scoped key events without Driver geometry scaling.
+    if (call.name !== "unicode" && (!app.windowSize || !snapshot.size || app.dpi == null))
+      throw new DesktopError("window_geometry_unavailable", "无法核对窗口尺寸或所在屏幕的 DPI，窗口可能被移出屏幕、隐藏或最小化。请停止输入并请用户把窗口移回屏幕后重新观察，不要重复读取同一窗口。")
     const live = await this.client.getSession({ session: session.name }, { signal }).catch(error => {
       if (error.inner?.errorCode === "session_not_started") this.sessions.delete(id)
       mapFailure(error)
@@ -360,6 +361,28 @@ export class DesktopDriver {
     checkCancelled(signal)
     if (live.session !== session.name || live.implicit || live.state !== ACTIVE_SESSION)
       throw new DesktopError("stale_snapshot", "Driver 会话已失效，请重新观察。")
+    let targetApp = app
+    let activated = false
+    if (mode === "foreground") {
+      if (!this.macOS) throw new DesktopError("invalid_arguments", "当前平台不支持前台操作。")
+      if (!targetApp.focused && activate) {
+        try {
+          targetApp = await activate()
+          activated = true
+        } catch (error) {
+          session.snapshots.delete(windowKey(app.pid, target.windowId))
+          throw error
+        }
+        if (targetApp.pid !== app.pid || targetApp.appId !== app.appId || targetApp.started !== app.started) {
+          session.snapshots.delete(windowKey(app.pid, target.windowId))
+          throw new DesktopError("target_changed", "置前后目标应用身份已变化，请重新列出窗口。")
+        }
+      }
+      if (!targetApp.focused || (!snapshot.focused && !activated)) {
+        session.snapshots.delete(windowKey(app.pid, target.windowId))
+        throw new DesktopError("target_focus_unconfirmed", "请用户手动点击目标窗口，再重新观察并确认 focused 为 true。后台操作刚结束时，应用自行置前可能被系统或 Driver 撤回。")
+      }
+    }
     // Once sent, even an unconfirmed gesture can change the UI. A second input needs a fresh observation.
     session.snapshots.delete(windowKey(app.pid, target.windowId))
     if (call.name === "unicode") {

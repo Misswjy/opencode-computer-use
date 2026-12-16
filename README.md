@@ -106,7 +106,7 @@ bun install --frozen-lockfile
 | `desktop_click` | 左键单击，指定 `elementToken` 或窗口截图像素 `x,y`。macOS 前台像素单击可加 `modifiers:["shift"]`。macOS Electron 后台仅支持令牌，Windows Chromium 拒绝后台点击。 |
 | `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`。仅 macOS 支持，网页输入框可能拒绝。微信前台可显式选择 `method:"unicode"` 逐字输入。 |
 | `desktop_set_value` | 用 `elementToken` 指定控件，以字符串 `value` 替换整个值。支持滑块等控件；macOS 原生单行文本框暂不支持。 |
-| `desktop_key` | 指定 `elementToken` 和 `combo`，如 `left`、`return`。macOS 还支持 `shift+left` 等组合键，Windows 仅支持单键。 |
+| `desktop_key` | 指定 `combo` 和 `elementToken`，如 `left`、`return`；macOS 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）。macOS 还支持 `shift+left` 等组合键，Windows 仅支持单键且必须提供控件令牌。 |
 | `desktop_scroll` | 指定 `elementToken` 或窗口截图像素 `x,y`，`direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 仅支持可滚动控件令牌和 `page`。 |
 | `desktop_screenshot` | 仅 macOS。必须指定 `mode:"foreground", display:"primary"`，返回整个主屏的 `desktop-image`，可能包含其他应用。没有窗口快照，不能用于输入。 |
 
@@ -125,13 +125,13 @@ desktop_window_state(target=<同一 target>, includeScreenshot=true)
 - `target` 包含 `appId`、`pid` 和十进制字符串 `windowId`。原样传递，不要把窗口 ID 转成 JavaScript 数字。
 - `elements` 包含可定位的控件及其 `elementToken`，`observations` 包含只读文本等信息。默认最多 120 个节点，文本预算约 30 KB。若 `truncated` 为 `true`，可用 `query` 缩小范围；若 `degraded` 为 `true`，请结合截图核实。
 - 每次读取都会生成新的 `snapshotId`，即使只截图也会替换本会话内该窗口的上次快照。截图以文件内容返回，最长边 1280 像素，以约 80 KB 为压缩目标。`image.coordinateSpace` 为 `window-image`，原点是窗口图像左上角。
-- `window_not_ready` 表示应用暂无可用窗口；`target_changed` 时请重新列出窗口。窗口截图不可用时不会自动还原窗口。`driver_unavailable` 会列出宿主架构和所需包版本，请在对应平台重新检查依赖。
+- `window_not_ready` 表示应用暂无可用窗口；`target_changed` 时请重新列出窗口；`window_not_visible` 表示目标窗口已隐藏、最小化或不在当前屏幕，若窗口仍存在请用户先手动显示窗口；`window_geometry_unavailable` 表示无法核对窗口尺寸或所在屏幕 DPI，可能窗口被移出屏幕，应停止输入并请用户移回窗口。窗口截图不可用时不会自动还原窗口。`driver_unavailable` 会列出宿主架构和所需包版本，请在对应平台重新检查依赖。
 
 ### macOS 前台操作和蓝光
 
-后台操作失败时先回读。用户同意接管并将指定窗口置前后，重新调用 `desktop_window_state`，确认 `focused:true`，再向 `click`、`type`、`key` 或 `scroll` 显式传入 `mode:"foreground"`。前台输入可能移动鼠标或使用真实键盘。前台插入限一批普通文本（最多 16 个 UTF-16 单元，不含回车、换行、Tab）。
+后台操作失败时先回读。用户同意接管后，向 `click`、`type`、`key` 或 `scroll` 显式传入 `mode:"foreground"`；插件会在独立的 `desktop_foreground` 授权和排队后置前目标窗口，重新核对进程身份、窗口尺寸、系统前台 PID 与 AX 焦点窗口，再投递输入。置前或焦点复核失败时返回 `target_focus_unconfirmed` 并停止。前台输入可能移动鼠标或使用真实键盘，前台插入限一批普通文本（最多 16 个 UTF-16 单元，不含回车、换行、Tab）。
 
-插件在获得授权并排队后重新核对系统前台 PID 和 AX 焦点窗口。后台操作刚结束时，Driver 可能撤回应用自行发起的置前。遇到 `target_focus_unconfirmed` 时，请手动点击目标窗口的标题栏，再重新观察；同应用的另一个窗口也不算匹配。插件不自动切前台或重放后台动作。
+插件在获得独立前台授权并排队后，会尝试把目标窗口置前，再核对系统前台 PID 和 AX 焦点窗口；后台操作永远不会自动切前台。遇到 `target_focus_unconfirmed` 时立即停止输入，手动点击目标窗口的标题栏，再重新观察；同应用的另一个窗口也不算匹配。不要自动重放、连续截图或改用其他方式重试。同一应用可能返回多个窗口，弹窗和搜索结果是独立窗口，需要单独观察并使用自己的快照。
 
 **微信逐字输入。** 微信（`com.tencent.xinWeChat`）的自绘聊天框没有暴露编辑控件时，先确认光标在目标输入框。用最新控件树中 `AXWindow` 的 `elementToken` 调用：
 

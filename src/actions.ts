@@ -69,9 +69,14 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
       if (!["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role))
         throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的文本控件。")
       return { name: "type_text", element_token: token, text: action.text, literal: true } as const
-    case "key":
-      if (!token) throw new DesktopError("target_focus_unconfirmed", "未能核实按键焦点，请指定窗口内的控件令牌。")
-      return { ...keys(action.combo, mac), element_token: token }
+    case "key": {
+      const chord = keys(action.combo, mac)
+      if (!token) {
+        if (!mac) throw new DesktopError("target_focus_unconfirmed", "未能核实按键焦点，请指定窗口内的控件令牌。")
+        return chord
+      }
+      return { ...chord, element_token: token }
+    }
     case "scroll":
       // 0.76.2 uses ScrollAmount_Large* even for by=line, and refuses background x/y on Windows.
       if (!mac && (!control?.scrollable || action.by !== "page"))
@@ -99,6 +104,7 @@ export function inputCall(action: InputAction, snapshot: Snapshot, session: stri
 }
 
 const observe = "请先重新观察该窗口，核实实际效果，不要自动重放。"
+const stopFocus = "停止输入：请用户手动点击目标窗口或输入框，确认焦点后再继续，不要自动重放或连续截图。"
 
 // 0.76.2 UniFFI enum ordinals. Keep the native package lazy so a missing binding
 // still goes through loadDriver's driver_unavailable path.
@@ -129,7 +135,10 @@ export function inputFailure(message: string, raw?: string, reported?: string) {
     "stale_snapshot", "target_changed", "target_focus_unconfirmed", "permission_denied",
     "background_occluded", "background_uipi_blocked",
   ].includes(code))) {
-    return { code, reason, effect: "refused", next: code === "stale_snapshot" ? observe : undefined }
+    return {
+      code, reason, effect: "refused",
+      next: code === "stale_snapshot" ? observe : code === "target_focus_unconfirmed" ? stopFocus : undefined,
+    }
   }
   return uncertain(code, reason)
 }

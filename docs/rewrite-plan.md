@@ -162,13 +162,13 @@ OpenCode / Code Mode → desktop_* 工具
 | `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；macOS 前台像素单击可加 `modifiers:["shift"]`，对应 Driver 的 `modifier` 数组 |
 | `desktop_type` | `text,elementToken` | 仅 macOS，向明确的编辑位置插入文字。无法确定位置时拒绝，不把插入变成覆盖或追加 |
 | `desktop_set_value` | `elementToken,value` | 仅后台，显式替换控件值。区分值已写入与业务已提交 |
-| `desktop_key` | `combo,elementToken` | macOS 支持单键及组合键，Windows 仅支持单键 |
+| `desktop_key` | `combo,elementToken?` | macOS 支持单键及组合键；省略 `elementToken` 时向后台指定窗口发送窗口级按键或快捷键。Windows 必须提供控件令牌且仅支持单键 |
 | `desktop_scroll` | `direction,amount:1,by`，定位用 `elementToken` 或 `x,y` | macOS 按行或页滚动；Windows 仅支持对可滚动控件令牌翻一页 |
 | `desktop_drag` | `fromX,fromY,toX,toY`，可选 `durationMs,button,modifiers` | 两端点来自同一窗口截图。带修饰键的拖拽只开放已验证的前台组合；不支持跨窗口或跨应用拖放 |
 
 所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。macOS 点击、插入、按键和滚动还接受显式 `mode:"foreground"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
 
-`desktop_type` 和 `desktop_key` 必须提供控件令牌。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
+`desktop_type` 和 Windows 的 `desktop_key` 必须提供控件令牌。macOS 的 `desktop_key` 省略控件令牌时仅向获准的指定窗口发送窗口级按键或快捷键，不聚焦页面内某个控件。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
 
 ### 4.3 目标与坐标
 
@@ -239,9 +239,9 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 
 三种权限必须能独立询问和拒绝；如果宿主无法区分，暂不开放对应的前台或整屏入口。保留 OpenCode 的拒绝语义。
 
-后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并将目标窗口置前后，插件要求重新观察，再发起**新的**前台调用。
+后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并授予 `desktop_foreground` 后，显式 `mode:"foreground"` 调用会在投递前置前指定窗口并重新核对焦点；失败则拒绝并消耗旧快照，不转为后台或粘贴重放。
 
-执行前核对实际前台窗口：macOS 在观察和投递前都核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号（通过 `_AXUIElementGetWindow` 获取）。任一核对失败则拒绝并消耗旧快照。Windows 计划用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID。同一应用的另一个窗口也不算匹配。Driver 可能短暂激活目标并尝试恢复焦点，不承诺恢复成功。插件不调用 `bring_to_front` 持续置前。
+执行前核对实际前台窗口：macOS 在观察和投递前都核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号（通过 `_AXUIElementGetWindow` 获取）。前台调用在独立授权后由 helper 激活目标应用并提升指定窗口，任一核对失败则拒绝并消耗旧快照。Windows 计划用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID。同一应用的另一个窗口也不算匹配。Driver 可能短暂激活目标并尝试恢复焦点，不承诺恢复成功；后台路径仍不会自动置前。
 
 ### 5.3 排队与投递
 

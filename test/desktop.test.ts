@@ -35,7 +35,7 @@ function state(input: GetWindowStateInput): WindowStateOutput {
 function fixture(
   overrides: Partial<ConstructorParameters<typeof DesktopDriver>[0]> = {},
   mac = false, disabledElectronDragApps: string[] = [],
-  typeUnicode?: ConstructorParameters<typeof DesktopDriver>[2],
+  typeUnicode?: ConstructorParameters<typeof DesktopDriver>[2], activateEnabled = false,
 ) {
   const events: string[] = []
   const sessions: string[] = []
@@ -64,14 +64,16 @@ function fixture(
   const installed = mock(async () => [{ appId: app.appId, name: app.name }])
   const resolve = mock(async () => [app])
   const verify = mock(async (apps: App[]) => apps)
-  const desktop = createDesktop({ assert }, driver, { resolve, verify, installed }, disabledElectronDragApps)
+  const activate = mock(async (_app: App, _windowId: string, _signal: AbortSignal) => {})
+  const platform = activateEnabled ? { resolve, verify, installed, activate } : { resolve, verify, installed }
+  const desktop = createDesktop({ assert }, driver, platform, disabledElectronDragApps)
   const tools: Record<string, Info> = {}
   desktop.register({ namespace() {}, add(tool) { tools[tool.name] = tool as Info } })
   async function call(name: string, input: unknown, id = "session-A", signal = new AbortController().signal) {
     const context = { sessionID: id, agent: "test", messageID: "msg", id: "call", signal } as ToolContext
     return name === "background" ? desktop.background(input, context) : tools[name].execute(input, context)
   }
-  return { desktop, driver, call, tools, assert, resolve, verify, installed, sessions, events }
+  return { desktop, driver, call, tools, assert, resolve, verify, activate, installed, sessions, events }
 }
 
 function data(result: Result) {
@@ -207,6 +209,51 @@ test("foreground requires a fresh focused observation and stops if the window lo
   expect(callTool).not.toHaveBeenCalled()
 })
 
+test("authorized foreground input activates the target window before dispatch", async () => {
+  const wechat = { ...app, appId: "com.tencent.xinWeChat" }
+  const win = { appId: wechat.appId, pid: wechat.pid, windowId: "43" }
+  const post = mock(async () => ({ posted: 2 }))
+  const callTool = mock(async () => reply({}))
+  const { call, resolve, verify, activate } = fixture({ callTool, async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXWindow"
+    return result
+  } }, true, [], post, true)
+  resolve.mockResolvedValue([wechat])
+  let focused = false
+  verify.mockImplementation(async (apps: App[]) => apps.map(item => ({ ...item, focused })))
+  activate.mockImplementation(async () => { focused = true })
+  const tree = data(await call("window_state", { target: win }))
+  expect(tree.focused).toBe(false)
+  const input = { target: win, snapshotId: tree.snapshotId, elementToken, mode: "foreground", method: "unicode", text: "你好" } as const
+  expect(data(await call("type", input))).toMatchObject({ method: "unicode", posted: 2, effect: "unverifiable" })
+  expect(activate).toHaveBeenCalledTimes(1)
+  expect(post).toHaveBeenCalledWith(win.pid, win.windowId, "你好", expect.any(AbortSignal))
+  expect(callTool).not.toHaveBeenCalled()
+})
+
+test("foreground activation failure stops without dispatch and invalidates the observation", async () => {
+  const wechat = { ...app, appId: "com.tencent.xinWeChat" }
+  const win = { appId: wechat.appId, pid: wechat.pid, windowId: "43" }
+  const post = mock(async () => ({ posted: 2 }))
+  const { call, resolve, verify, activate } = fixture({ async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXWindow"
+    return result
+  } }, true, [], post, true)
+  resolve.mockResolvedValue([wechat])
+  verify.mockImplementation(async (apps: App[]) => apps.map(item => ({ ...item, focused: false })))
+  activate.mockRejectedValueOnce(new DesktopError("target_focus_unconfirmed", "cannot focus"))
+  const tree = data(await call("window_state", { target: win }))
+  const input = { target: win, snapshotId: tree.snapshotId, elementToken, mode: "foreground", method: "unicode", text: "你好" } as const
+  expect(data(await call("type", input))).toMatchObject({
+    code: "target_focus_unconfirmed", effect: "refused", next: expect.stringContaining("停止输入"),
+  })
+  expect(post).not.toHaveBeenCalled()
+  expect(data(await call("type", input)).code).toBe("stale_snapshot")
+  expect(activate).toHaveBeenCalledTimes(1)
+})
+
 test("primary display capture has an independent grant and no input or snapshot capability", async () => {
   const getDesktopState = mock(async () => ({
     ...reply({ display: "primary", screenshot_width: 800, screenshot_height: 500, capture_id: "private" }),
@@ -277,6 +324,7 @@ test("pending permission does not occupy the queue; window IDs survive the JSON/
   expect(list.windows.map((w: { title: string }) => w.title)).toEqual(["A", "B"])
   expect(list.windows[0].target).toEqual(target)
   expect(list.windows[1].minimized).toBe(true)
+  expect(list.hint).toContain("visible:false")
   grant.resolve()
   const observed = data(await waiting)
   expect(seen[0]).toMatchObject({
@@ -355,6 +403,14 @@ test("native refusal and response target mismatch cannot publish a snapshot", as
   })
   expect(data(await call("windows", { app: 42 })).code).toBe("permission_denied")
   expect(data(await call("window_state", { target })).code).toBe("target_changed")
+})
+
+test("hidden or offscreen windows report actionable visibility errors instead of target_changed", async () => {
+  const { call, verify } = fixture()
+  verify.mockRejectedValueOnce(new DesktopError("window_not_visible", "hidden"))
+  expect(data(await call("window_state", { target }))).toMatchObject({
+    code: "window_not_visible", next: expect.stringContaining("visible:false"),
+  })
 })
 
 test("macOS owner mismatch and missing-window errors do not expose other window metadata", async () => {
@@ -517,8 +573,12 @@ test("background typing cannot use a guessed focus, password control or unconfir
     const { call } = fixture({ callTool }, mac)
     const { snapshotId } = data(await call("window_state", { target, includeScreenshot: true }))
     const base = { target, snapshotId }
-    for (const request of [{ tool: "key", combo: "return" }, { tool: "type", text: "a" }, { tool: "type", x: 1, y: 1, text: "a" }])
+    for (const request of [{ tool: "type", text: "a" }, { tool: "type", x: 1, y: 1, text: "a" }])
       expect(data(await call("background", { ...base, ...request })).code).toBe("target_focus_unconfirmed")
+    if (!mac) {
+      expect(data(await call("background", { ...base, tool: "key", combo: "return" })).code).toBe("target_focus_unconfirmed")
+      expect(data(await call("key", { ...base, combo: "return" })).code).toBe("invalid_arguments")
+    }
     const password = { ...base, tool: "set_value", elementToken: "s00000001:1", value: "secret" }
     expect(data(await call("background", password)).code).toBe("background_unavailable")
     const combo = { ...base, tool: "key", elementToken, combo: mac ? "win+c" : "cmd+c" }
@@ -629,6 +689,27 @@ test("WeChat Unicode input is opt-in, foreground-only and bound to a fresh AXWin
   expect(callTool).not.toHaveBeenCalled()
 })
 
+test("missing geometry is not stale_snapshot and WeChat Unicode input does not require window DPI", async () => {
+  const wechat = { ...app, appId: "com.tencent.xinWeChat", focused: true, dpi: undefined, windowSize: undefined }
+  const win = { appId: wechat.appId, pid: wechat.pid, windowId: "43" }
+  const post = mock(async () => ({ posted: 4 }))
+  const callTool = mock(async () => reply({}))
+  const { call, resolve } = fixture({ callTool, async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXWindow"
+    return result
+  } }, true, [], post)
+  resolve.mockResolvedValue([wechat])
+  const tree = data(await call("window_state", { target: win }))
+  expect(data(await call("click", { target: win, snapshotId: tree.snapshotId, mode: "background", elementToken })))
+    .toMatchObject({ code: "window_geometry_unavailable", effect: "refused", next: expect.stringContaining("停止输入") })
+  expect(data(await call("type", {
+    target: win, snapshotId: tree.snapshotId, elementToken, mode: "foreground", method: "unicode", text: "你好",
+  }))).toMatchObject({ method: "unicode", effect: "unverifiable", posted: 4 })
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(callTool).not.toHaveBeenCalled()
+})
+
 test("Unicode input distinguishes focus loss before and after posting and never replays interrupted drafts", async () => {
   const wechat = { ...app, appId: "com.tencent.xinWeChat", focused: true }
   const win = { appId: wechat.appId, pid: wechat.pid, windowId: "43" }
@@ -649,6 +730,32 @@ test("Unicode input distinguishes focus loss before and after posting and never 
   post.mockRejectedValueOnce(new Error("interrupted"))
   expect(await insert()).toMatchObject({ code: "helper_failed", effect: "unverifiable" })
   expect(post).toHaveBeenCalledTimes(3)
+})
+
+test("macOS window-level shortcuts can omit elementToken without focusing a control", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable", route: "synthetic_events" }))
+  const { call, assert, verify, resolve } = fixture({ callTool }, true)
+  const mac = { ...app, appId: "test.mac" }
+  const win = { ...target, appId: mac.appId }
+  resolve.mockResolvedValue([mac])
+  verify.mockResolvedValue([mac])
+  const { snapshotId } = data(await call("window_state", { target: win }))
+  const input = { target: win, snapshotId, combo: "cmd+t" }
+  const result = data(await call("key", input))
+  expect(result).toMatchObject({ mode: "background", route: "synthetic_events", effect: "unverifiable" })
+  expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "desktop", metadata: expect.objectContaining({ tool: "desktop_key", mode: "background" }),
+  }))
+  expect(callTool).toHaveBeenCalledTimes(1)
+  const [name, json] = callTool.mock.calls[0]
+  expect(name).toBe("hotkey")
+  expect(JSON.parse(json)).toMatchObject({
+    delivery_mode: "background", target: { kind: "window", pid: mac.pid }, keys: ["cmd", "t"],
+  })
+  expect(JSON.parse(json)).not.toHaveProperty("element_token")
+  expect(json).toContain(`"window_id":${target.windowId}`)
+  expect(data(await call("key", input)).code).toBe("stale_snapshot")
+  expect(callTool).toHaveBeenCalledTimes(1)
 })
 
 test("macOS maps the per-action delivery contract and discloses the Electron drag path", async () => {

@@ -65,10 +65,10 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
 | 用途 | 工具与限制 |
 |---|---|
 | 启动与观察 | `launch`、`windows`、`window_state`。启动优先复用实例；读取每次生成新的 `snapshotId`。 |
-| 指定窗口输入 | `click` 左键单击、`type` 插入、`set_value` 整值替换、`key` 按键、`scroll` 单单位滚动。传回原始 `target` 和最新 `snapshotId`，优先用 `elementToken`。坐标仅限点击、滚动，使用这次窗口截图内的像素。原生单行文本框不支持整值替换。 |
+| 指定窗口输入 | `click` 左键单击、`type` 插入、`set_value` 整值替换、`key` 按键、`scroll` 单单位滚动。传回原始 `target` 和最新 `snapshotId`，优先用 `elementToken`。macOS 的 `key` 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）；Windows 必须提供控件令牌。坐标仅限点击、滚动，使用这次窗口截图内的像素。原生单行文本框不支持整值替换。 |
 | 主屏观察 | `screenshot({mode:"foreground", display:"primary"})` 仅返回主屏图，不能作为输入快照。 |
 
-输入默认在后台执行。每步后重新观察，效果未知或取消时先回读，避免重复输入。需前台接管时，先征得用户同意，让用户点击目标窗口标题栏，重新观察到 `focused:true` 后，仅对 `click`、`type`、`key`、`scroll` 显式传 `mode:"foreground"`。前台像素单击可传 `modifiers:["shift"]`。前台文本限 16 个 UTF-16 单元且不含回车、换行或 Tab。拖拽未开放。
+输入默认在后台执行。每步后重新观察，效果未知或取消时先回读，避免重复输入。需前台接管时，先征得用户同意，仅对 `click`、`type`、`key`、`scroll` 显式传 `mode:"foreground"`；插件会在独立的 `desktop_foreground` 授权后置前目标窗口并重新核对焦点，失败则返回 `target_focus_unconfirmed` 并停止。前台像素单击可传 `modifiers:["shift"]`。前台文本限 16 个 UTF-16 单元且不含回车、换行或 Tab。拖拽未开放。遇到 `target_focus_unconfirmed` 时立即停止输入并请用户点击目标窗口，不要连续截图或自动重试；弹窗或搜索结果可能是同一应用的另一个窗口，需要重新列出窗口并单独观察。
 
 微信（`com.tencent.xinWeChat`）的自绘输入框没有编辑控件时，先确认目标输入框已有光标。使用最新快照的 `AXWindow` 令牌调用 `tools.desktop.type({target, snapshotId, elementToken, mode:"foreground", method:"unicode", text:"中文测试"})`。每个字符间隔 150 毫秒，失焦即停，不使用剪贴板或发送消息。`posted` 仅表示投递的字符数，请核对草稿，不自动重放。
 
