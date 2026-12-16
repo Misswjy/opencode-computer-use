@@ -58,7 +58,11 @@ type WindowInfo = { windowId: string; dpi: number; secondary: boolean; contentWi
 type WindowState = {
   presses: number; text: string; top?: number; downs?: number; arrows?: number; slider?: number; edits?: number
   shifted?: number; wheels?: number; moves?: number; ups?: number
+  shiftedDowns?: number; shiftedMoves?: number; lastX?: number
+  shiftHeld?: boolean; mouseHeld?: boolean; arrowHeld?: boolean
 }
+type PairCommand = "state" | "resize" | "watch-edit" | "front-A" | "front-B" | "cover" | "uncover"
+  | "watch-down" | "watch-move" | "watch-text" | "watch-arrow" | "input-state"
 
 export async function startPair(kind: PairKind = "native") {
   assert(["win32-x64", "darwin-arm64"].includes(`${process.platform}-${process.arch}`))
@@ -80,7 +84,7 @@ export async function startPair(kind: PairKind = "native") {
   }
   return {
     cwd, appId, pid: pair.pid!, ids: await read<WindowInfo>(),
-    state(command: "state" | "resize" | "watch-edit" | "front-A" | "front-B" | "cover" | "uncover" = "state") {
+    state(command: PairCommand = "state") {
       pair.stdin.write(`${command}\n`)
       return read<WindowState>()
     },

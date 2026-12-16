@@ -208,11 +208,16 @@ try {
     }
     console.log("PASS 同一 desktop 应用授权：六个后台工具、快照失效、B 窗回读及 A 窗隔离")
   }
-  if (!foreground) await checkBackground()
-  else {
-    const { A, B } = initial
+  if (foreground) {
     configure(true, true)
     await invoke("api", "post", "/api/location/reload")
+  }
+  await checkBackground()
+  if (foreground) {
+    const { A, B } = await pair.state()
+    // Unlike a physical click, a programmatic activation is considered self-activation
+    // by 0.76.2's key_focus_guard during its 2500 ms post-action order watch.
+    await Bun.sleep(2500)
     await pair.state("front-A")
     fronted = true
     assert.equal((await helper.verify(apps, ids.A.windowId, signal))[0].focused, true, "未取得 A 窗焦点")
@@ -241,13 +246,17 @@ try {
       const click = await tools.desktop.click(await address("Action-B"));
       const typed = await tools.desktop.type({...await address("Edit-B"), text:"字"});
       const key = await tools.desktop.key({...await address("Edit-B"), combo:"shift+left"});
+      const pad = await read(true);
+      const padScale = pad.image.width / ${ids.B.contentWidth};
+      const shifted = await tools.desktop.click({target, mode, snapshotId:pad.snapshotId, modifiers:["shift"],
+        x:Math.round(200*padScale), y:Math.round(pad.image.height-35*padScale)});
       const frame = await read(true);
       const scale = frame.image.width / ${ids.B.contentWidth};
       const scroll = await tools.desktop.scroll({target, mode, snapshotId:frame.snapshotId,
         x:Math.round(200*scale), y:Math.round(frame.image.height-35*scale), direction:"down", by:"line", amount:1});
-      return [click, typed, key, scroll].map(v => typeof v === "string" ? JSON.parse(v) : v)`)
+      return [click, typed, key, shifted, scroll].map(v => typeof v === "string" ? JSON.parse(v) : v)`)
     const results = JSON.parse(output)
-    assert.equal(results.length, 4, output)
+    assert.equal(results.length, 5, output)
     for (const result of results) {
       assert.deepEqual(result.target, target)
       assert.equal(result.mode, "foreground")
@@ -258,8 +267,11 @@ try {
     assert.equal(after.B.presses, B.presses + 1)
     assert(after.B.text.includes("字"), JSON.stringify(after.B))
     assert.equal(after.B.shifted, B.shifted! + 1)
+    assert.equal(after.B.shiftedDowns, B.shiftedDowns! + 1)
+    assert.equal(after.B.downs, B.downs! + 1)
+    assert.equal(after.B.ups, B.ups! + 1)
     assert(after.B.wheels! > B.wheels!)
-    console.log("PASS 指定窗口前台点击、插入、组合键和滚动", results.map((r: {route: string}) => r.route))
+    console.log("PASS 同一实例后台转前台，点击、插入、组合键、Shift 单击和滚动", results.map((r: {route: string}) => r.route))
 
     await pair.state("cover")
     const info = JSON.parse(await run(display))

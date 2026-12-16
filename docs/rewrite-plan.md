@@ -28,12 +28,19 @@
 
 **两端都要在真实 OpenCode 服务中验收。** 独立运行时能加载 SDK、系统前台 PID 不变、Driver 报告已投递，分别不足以证明插件能加载、用户打字不丢键、业务操作已完成。前台投递和执行中取消也需分别实测。
 
-### macOS P3 首轮验收（2026-12-16）
+### macOS P3 验收（2026-12-16）
 
-- **权限和窗口。** 在 OpenCode 2.5.1 服务中允许测试应用的 `desktop` 后，分别拒绝 `desktop_foreground` 和 `desktop_display`，两者均未投递。独立放行这两项后，A 窗置前时发给 B 窗的点击返回 `target_focus_unconfirmed`。B 窗置前并重新观察后，按钮点击、中文插入、Shift+左方向键和单次滚动均由应用回读确认，A 窗状态未变。点击报告 `accessibility`，其余三项报告 `global_input`。
-- **焦点限制。** 同一 AppKit 实例先完成整套后台操作再切换前台时，遇到 B 窗焦点无法确认，插件停止输入。`bun run test:foreground` 使用独立实例验证前台路径；前后台连续切换仍需进一步排查。
+- **权限和窗口。** 在 OpenCode 2.5.1 服务中允许测试应用的 `desktop` 后，分别拒绝 `desktop_foreground` 和 `desktop_display`，两者均未投递。独立放行这两项后，A 窗置前时发给 B 窗的点击返回 `target_focus_unconfirmed`。B 窗置前并重新观察后，按钮点击、中文插入、Shift+左方向键、Shift 像素单击和单次滚动均由应用回读确认，A 窗状态未变。按钮令牌点击报告 `accessibility`，其余四项报告 `global_input`。
+- **同一实例切换通过。** 复现时，后台动作结束后测试程序调用 `NSApp.activate`，成为系统前台约 53 ms 后又失焦。0.76.2 的 [窗口顺序保护](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/key_focus_guard.rs#L270-L349)在后台动作结束后继续观察 2.5 秒，可能撤回应用自行激活；[真实用户切换另有判断](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/focus_arbiter.rs#L234-L246)。`bun run test:foreground` 等保护期结束后才让测试程序自行置前，同一实例连续完成后台动作、A 窗错窗拒绝和 B 窗前台操作，中间不重载插件。正式工具没有固定等待、自动置前或重试，仍要求观察和投递前的焦点都匹配。
 - **主屏和蓝光。** 主屏返回 `1279×827`、`desktop-image`，没有窗口快照。另在双屏上验证亮度切换、13 秒续期、隐藏与恢复，灰色测试板截图未混入蓝光。详见[实测记录](./activity-glow.md#落地与验收)。
-- **待验收。** 前台拖拽、带修饰键的点击、长文本以及执行中取消尚未完成验收。当前不注册拖拽、不接受点击修饰键。前台插入按 0.76.2 的 [Unicode 批次大小](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs#L165-L204)限制为 16 个 UTF-16 单元，不接受会拆成独立键的回车、换行、Tab。
+
+**前台中断。** [真机脚本](../test/desktop/foreground.ts)在测试应用首次回调时取消，对比回调时、Promise 结束时和随后 1.5 秒的应用状态，同时核对 Shift、左方向键、鼠标左键的系统按下状态和 A 窗隔离。
+
+| 路径 | 实测结果 | 插件处理 |
+|---|---|---|
+| Driver 普通拖拽、Shift 拖拽 | 普通拖拽 800 ms、6 步到达 `x=320`。两种拖拽均在第 1 步取消，Promise 结束后仍收到 5 次移动及松开 | 取消不通过，`desktop_drag` 不注册 |
+| Driver 512 字前台插入 | 首次回调和 Promise 结束时均为 16 字，之后仍写入 496 字 | 取消不通过，按 [Unicode 批次大小](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs#L165-L204)限制为 16 个 UTF-16 单元，拒绝回车、换行和 Tab。512 字请求在投递前拒绝 |
+| 正式工具 Shift 像素单击、16 字前台插入、Shift+左方向键 | 三项均返回 `cancelled`、`unverifiable`，旧快照失效，应用无后续输入，按键和鼠标已释放，会话数归零；下一次普通左方向键不带 Shift | 开放已验收路径，已送达的部分不视为撤销 |
 
 ### macOS 真机验收（2026-12-16）
 
@@ -120,7 +127,7 @@ OpenCode / Code Mode → desktop_* 工具
 
 ## 4. 工具设计
 
-两端在 `desktop` 命名空间规划 **10 个工具**。`desktop_drag` 因后台取消后仍继续投递、前台取消未验证而未注册；`desktop_screenshot` 和显式前台模式暂限 macOS。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
+两端在 `desktop` 命名空间规划 **10 个工具**。`desktop_drag` 因取消后仍继续投递而未注册；`desktop_screenshot` 和显式前台模式暂限 macOS。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
 
 ### 4.1 应用与窗口
 
@@ -141,7 +148,7 @@ OpenCode / Code Mode → desktop_* 工具
 
 | 工具 | 主要参数（另需窗口和快照） | 语义与路由 |
 |---|---|---|
-| `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；像素点击使用窗口截图 |
+| `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；macOS 前台像素单击可加 `modifiers:["shift"]`，对应 Driver 的 `modifier` 数组 |
 | `desktop_type` | `text,elementToken` | 仅 macOS，向明确的编辑位置插入文字。无法确定位置时拒绝，不把插入变成覆盖或追加 |
 | `desktop_set_value` | `elementToken,value` | 仅后台，显式替换控件值。区分值已写入与业务已提交 |
 | `desktop_key` | `combo,elementToken` | macOS 支持单键及组合键，Windows 仅支持单键 |

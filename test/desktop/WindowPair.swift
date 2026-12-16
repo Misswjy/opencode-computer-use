@@ -2,10 +2,22 @@ import AppKit
 
 final class Pad: NSView {
     var downs = 0, moves = 0, ups = 0, wheels = 0
+    var shiftedDowns = 0, shiftedMoves = 0
+    var lastX = 0
+    var onEvent: ((String) -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { downs += 1 }
-    override func mouseDragged(with event: NSEvent) { moves += 1 }
+    override func mouseDown(with event: NSEvent) {
+        downs += 1
+        if event.modifierFlags.contains(.shift) { shiftedDowns += 1 }
+        onEvent?("down")
+    }
+    override func mouseDragged(with event: NSEvent) {
+        moves += 1
+        lastX = Int(event.locationInWindow.x.rounded())
+        if event.modifierFlags.contains(.shift) { shiftedMoves += 1 }
+        onEvent?("move")
+    }
     override func mouseUp(with event: NSEvent) { ups += 1 }
     override func scrollWheel(with event: NSEvent) { wheels += 1 }
 }
@@ -18,6 +30,8 @@ final class WindowPair: NSObject, NSApplicationDelegate {
     var presses = [0, 0]
     var arrows = [0, 0]
     var shifted = [0, 0]
+    var changes = [0, 0]
+    var watching: String?
     var appKitActivations = 0
     var becameForeground = false
     var cover: NSWindow?
@@ -53,6 +67,7 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         window.contentView?.addSubview(slider)
         sliders.append(slider)
         let pad = Pad(frame: NSRect(x: 160, y: 12, width: 210, height: 70))
+        if id == "B" { pad.onEvent = { [weak self] event in self?.notify(event) } }
         window.contentView?.addSubview(pad)
         pads.append(pad)
         window.orderBack(nil)
@@ -73,7 +88,8 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         let pad = pads[index]
         return ["presses": presses[index], "text": edits[index].stringValue, "slider": sliders[index].doubleValue,
                 "downs": pad.downs, "moves": pad.moves, "ups": pad.ups, "wheels": pad.wheels,
-                "arrows": arrows[index], "shifted": shifted[index]]
+                "arrows": arrows[index], "shifted": shifted[index], "edits": changes[index],
+                "shiftedDowns": pad.shiftedDowns, "shiftedMoves": pad.shiftedMoves, "lastX": pad.lastX]
     }
 
     func report(_ a: [String: Any], _ b: [String: Any]) {
@@ -81,9 +97,27 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         FileHandle.standardOutput.write(data + Data([10]))
     }
 
+    // The first application callback, not a guessed timer, triggers the cancellation.
+    func notify(_ event: String) {
+        if watching == "watch-\(event)" {
+            watching = nil
+            report(state(0), state(1))
+        }
+    }
+
     // Only the opt-in foreground test may bring the fixture forward.
     func command(_ command: String) {
         switch command {
+        case "watch-down", "watch-move", "watch-text", "watch-arrow":
+            watching = command
+            return
+        case "input-state":
+            var b = state(1)
+            b["shiftHeld"] = CGEventSource.flagsState(.combinedSessionState).contains(.maskShift)
+            b["mouseHeld"] = CGEventSource.buttonState(.combinedSessionState, button: .left)
+            b["arrowHeld"] = CGEventSource.keyState(.combinedSessionState, key: 123)
+            report(state(0), b)
+            return
         case "resize":
             var rect = windows[1].frame
             rect.size.width -= 80
@@ -118,10 +152,17 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         let screens = NSScreen.screens
         let a = show("A", on: screens[0])
         let b = show("B", on: screens.count > 1 ? screens[1] : screens[0])
+        for (index, edit) in edits.enumerated() {
+            NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: edit, queue: .main) { _ in
+                self.changes[index] += 1
+                if index == 1 { self.notify("text") }
+            }
+        }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 123, let index = self.windows.firstIndex(where: { $0 == event.window }) {
                 self.arrows[index] += 1
                 if event.modifierFlags.contains(.shift) { self.shifted[index] += 1 }
+                if index == 1 { self.notify("arrow") }
             }
             return event
         }

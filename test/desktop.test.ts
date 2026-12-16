@@ -166,6 +166,27 @@ test("macOS foreground delivery checks both grants and keeps the verified window
   expect(JSON.parse(json)).toMatchObject({ target: { kind: "window", pid: target.pid }, delivery_mode: "foreground", element_token: elementToken })
 })
 
+test("only macOS foreground pixel clicks admit one verified Shift modifier", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const { call, verify, assert } = fixture({ callTool }, true)
+  verify.mockResolvedValue([{ ...app, focused: true }])
+  const { snapshotId } = data(await call("window_state", { target, includeScreenshot: true }))
+  const base = { target, snapshotId, mode: "foreground", modifiers: ["shift"] }
+  const click = { ...base, x: 52, y: 47 }
+  for (const request of [
+    { ...base, elementToken }, { ...click, mode: undefined }, { ...click, mode: "background" },
+    { ...click, modifiers: [] }, { ...click, modifiers: ["cmd"] }, { ...click, modifiers: ["shift", "shift"] },
+    { ...click, modifier: ["shift"] },
+  ]) expect(data(await call("click", request)).code).toBe("invalid_arguments")
+  expect(assert).toHaveBeenCalledTimes(1)
+  expect(callTool).not.toHaveBeenCalled()
+  expect(data(await call("click", click)).mode).toBe("foreground")
+  const [name, json] = callTool.mock.calls[0]
+  expect(name).toBe("click")
+  expect(JSON.parse(json)).toMatchObject({ delivery_mode: "foreground", modifier: ["shift"], x: 52, y: 47 })
+  expect(data(await fixture().call("click", click)).code).toBe("invalid_arguments")
+})
+
 test("foreground requires a fresh focused observation and stops if the window loses focus during approval", async () => {
   const callTool = mock(async () => reply({}))
   const { call, verify, assert } = fixture({ callTool }, true)

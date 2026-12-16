@@ -332,7 +332,7 @@ export class DesktopDriver {
       throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少辅助功能权限。")
     if (mode === "foreground" && (!this.macOS || !snapshot.focused || !app.focused)) {
       session.snapshots.delete(windowKey(app.pid, target.windowId))
-      throw new DesktopError("target_focus_unconfirmed", "请将指定窗口置前并重新观察，确认 focused 为 true 后再操作。")
+      throw new DesktopError("target_focus_unconfirmed", "请用户手动点击目标窗口，再重新观察并确认 focused 为 true。后台操作刚结束时，应用自行置前可能被系统或 Driver 撤回。")
     }
     if (!app.windowSize || !snapshot.size || app.dpi == null)
       throw new DesktopError("stale_snapshot", "无法核对窗口尺寸与 DPI，请重新观察。")

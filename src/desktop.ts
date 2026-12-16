@@ -49,6 +49,9 @@ const launchInput = z.strictObject({ app: launchName })
 const clickInput = z.strictObject({
   ...interactive, ...location, button: z.literal("left").optional(), count: z.literal(1).optional(),
 })
+const macClickInput = clickInput.extend({
+  modifiers: z.array(z.literal("shift")).length(1).optional().describe("仅前台窗口截图坐标可用 [\"shift\"]。"),
+})
 const typeInput = z.strictObject({ ...interactive, elementToken, text: text.min(1) })
 const valueInput = z.strictObject({ ...common, elementToken, value: text })
 const keyInput = z.strictObject({ ...interactive, elementToken, combo: name })
@@ -87,7 +90,7 @@ const actionTools = {
 
 const actionInput = z.discriminatedUnion("tool", [
   launchInput.extend({ tool: z.literal("launch") }),
-  clickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
+  macClickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
   typeInput.extend({ tool: z.literal("type"), ...location }),
   valueInput.extend({ tool: z.literal("set_value") }),
   keyInput.extend({ tool: z.literal("key"), elementToken: elementToken.optional() }),
@@ -101,7 +104,9 @@ const actionInput = z.discriminatedUnion("tool", [
   if (input.x !== undefined || input.y !== undefined)
     return input.x !== undefined && input.y !== undefined && !input.elementToken
   return !!input.elementToken || input.tool === "type"
-}, "定位只能使用一个 elementToken 或一对 x、y。")
+}, "定位只能使用一个 elementToken 或一对 x、y。").refine(input =>
+  input.tool !== "click" || !input.modifiers || (input.mode === "foreground" && input.x !== undefined),
+  "Shift 单击需要显式前台模式和窗口截图坐标。")
 
 export type InputAction = Exclude<z.infer<typeof actionInput>, { tool: "launch" }>
 
@@ -329,12 +334,17 @@ export function createDesktop(
       for (const [tool, definition] of Object.entries(actionTools)) {
         const positioned = tool === "click" || tool === "scroll"
         const supportsForeground = tool !== "set_value" && tool !== "launch"
-        const schema = supportsForeground && !mac ? definition.input.extend({ mode: common.mode }) : definition.input
+        const schema = mac && tool === "click" ? macClickInput
+          : supportsForeground && !mac ? definition.input.extend({ mode: common.mode }) : definition.input
         editor.add({
           name: tool, options, description: definition.description + (mac && supportsForeground
             ? " 默认后台。仅用户同意接管且目标窗口已置前并重新观察为 focused:true 时，显式传 mode:foreground。" : ""),
           input: {
             ...z.toJSONSchema(schema, { target: "draft-7" }),
+            ...(mac && tool === "click" && {
+              if: { required: ["modifiers"] },
+              then: { required: ["mode", "x", "y"], properties: { mode: { const: "foreground" } } },
+            }),
             ...(positioned && { oneOf: [
               { required: ["elementToken"], not: { anyOf: [{ required: ["x"] }, { required: ["y"] }] } },
               { required: ["x", "y"], not: { required: ["elementToken"] } },

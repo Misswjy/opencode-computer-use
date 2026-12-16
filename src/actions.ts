@@ -46,7 +46,7 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
         unavailable("Driver 0.76.2 在取消后仍继续发送连击，只支持单击。")
       if (token && action.button && action.button !== "left")
         unavailable("控件动作只支持一次左键点击，其他点击需使用窗口截图。")
-      return { name: "click", ...location, button: action.button, count: action.count } as const
+      return { name: "click", ...location, button: action.button, count: action.count, modifier: action.modifiers } as const
     case "set_value":
       // Native AXTextField replacement is retyped one key at a time. Web fields use AXValue.
       if (mac && control?.role === "AXTextField" && !control.web)
