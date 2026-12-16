@@ -758,6 +758,38 @@ test("macOS window-level shortcuts can omit elementToken without focusing a cont
   expect(callTool).toHaveBeenCalledTimes(1)
 })
 
+test("macOS key with an AXWindow token is delivered as a window-level key and keeps control tokens", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable", route: "global_input" }))
+  const { call, assert, verify, resolve } = fixture({ callTool, async getWindowState(input) {
+    const result = state(input)
+    result.elements![0].role = "AXWindow"
+    result.elements![1] = { role: "AXTextField", depth: 2, elementIndex: 1n, elementToken: "s00000001:1" }
+    return result
+  } }, true)
+  const mac = { ...app, appId: "com.tencent.xinWeChat", focused: true }
+  const win = { ...target, appId: mac.appId }
+  resolve.mockResolvedValue([mac])
+  verify.mockResolvedValue([mac])
+  const { snapshotId } = data(await call("window_state", { target: win }))
+  const windowKey = await call("key", { target: win, snapshotId, elementToken: "s00000001:0", mode: "foreground", combo: "return" })
+  expect(data(windowKey)).toMatchObject({ mode: "foreground", route: "global_input", effect: "unverifiable" })
+  expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({ action: "desktop_foreground" }))
+  expect(callTool).toHaveBeenCalledTimes(1)
+  const [name, json] = callTool.mock.calls[0]
+  expect(name).toBe("press_key")
+  expect(JSON.parse(json)).toMatchObject({
+    delivery_mode: "foreground", target: { kind: "window", pid: mac.pid }, key: "return",
+  })
+  expect(JSON.parse(json)).not.toHaveProperty("element_token")
+
+  const fresh = data(await call("window_state", { target: win })).snapshotId
+  await call("key", { target: win, snapshotId: fresh, elementToken: "s00000001:1", combo: "left" })
+  expect(callTool).toHaveBeenCalledTimes(2)
+  const [controlName, controlJson] = callTool.mock.calls[1]
+  expect(controlName).toBe("press_key")
+  expect(JSON.parse(controlJson)).toMatchObject({ key: "left", element_token: "s00000001:1" })
+})
+
 test("macOS maps the per-action delivery contract and discloses the Electron drag path", async () => {
   const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable", route: "synthetic_events" }))
   const { call, resolve, assert } = fixture({ callTool }, true)

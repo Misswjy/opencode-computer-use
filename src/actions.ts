@@ -75,6 +75,8 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
         if (!mac) throw new DesktopError("target_focus_unconfirmed", "未能核实按键焦点，请指定窗口内的控件令牌。")
         return chord
       }
+      // AXWindow is not a focusable control, so address the key at the window itself.
+      if (mac && control?.role === "AXWindow") return chord
       return { ...chord, element_token: token }
     }
     case "scroll":
