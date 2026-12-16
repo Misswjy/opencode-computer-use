@@ -1,4 +1,4 @@
-// Opt-in local acceptance test. Only target the isolated app created below.
+// Only the opt-in --foreground run uses real input and a covered primary display.
 import assert from "node:assert/strict"
 import { execFile, spawn } from "node:child_process"
 import { writeFileSync } from "node:fs"
@@ -10,7 +10,9 @@ import { helper } from "../../src/helper"
 import { startPair } from "./pair"
 
 const windows = process.platform === "win32"
-const cli = process.argv[2] ?? Bun.which("opencode")
+const foreground = process.argv.includes("--foreground")
+assert(!foreground || process.platform === "darwin", "前台验收仅支持 macOS")
+const cli = process.argv.slice(2).find(arg => arg !== "--foreground") ?? Bun.which("opencode")
 assert(cli, "请把 OpenCode V2 CLI 加入 PATH，或把可执行文件绝对路径作为参数传入。")
 const pair = await startPair()
 const { cwd, appId, ids } = pair
@@ -51,12 +53,18 @@ const model = Bun.serve({
   },
 })
 
-function configure(allow: boolean) {
+function configure(allow: boolean, interactive = false) {
   writeFileSync(join(cwd, "opencode.json"), JSON.stringify({
     plugins: [new URL("../../", import.meta.url).href],
     permissions: [
       { action: "desktop", resource: "*", effect: "deny" },
+      { action: "desktop_foreground", resource: "*", effect: "deny" },
+      { action: "desktop_display", resource: "*", effect: "deny" },
       ...(allow ? [{ action: "desktop", resource: appId.replaceAll("\\", "/"), effect: "allow" }] : []),
+      ...(interactive ? [
+        { action: "desktop_foreground", resource: appId, effect: "allow" },
+        { action: "desktop_display", resource: "primary", effect: "allow" },
+      ] : []),
     ],
     providers: { fixture: {
       name: "Local fixture", package: "@opencode/ai/providers/openai-compatible",
@@ -70,6 +78,7 @@ function configure(allow: boolean) {
 configure(false)
 const server = spawn(cli, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { ...opts, timeout: 90_000 })
 server.stderr.resume()
+let fronted = false
 try {
   const url = await serverAddress()
   const signal = new AbortController().signal
@@ -100,6 +109,14 @@ try {
   console.log("PASS desktop 同时拒绝读取和后台点击")
   configure(true)
   await invoke("api", "post", "/api/location/reload")
+  const display = `return await tools.desktop.screenshot({mode:"foreground", display:"primary"})`
+  if (!windows) {
+    assert.match(await run(display), /Permission denied: desktop_display/)
+    assert.match(await run(`return await tools.desktop.click({
+      target:${JSON.stringify(target)}, snapshotId:"denied", elementToken:"denied", mode:"foreground"
+    })`), /Permission denied: desktop_foreground/)
+    console.log("PASS desktop 允许时，主屏截图和前台输入仍可独立拒绝")
+  }
   const snapshots = new Set<string>()
   for (const id of ["A", "B", "A"] as const) {
     if (snapshots.size === 2) await invoke("api", "post", "/api/location/reload")
@@ -136,7 +153,8 @@ try {
   if (!windows && Math.max(ids.A.dpi, ids.B.dpi) < 144) console.log("SKIP Retina：未检测到 2× 屏幕")
 
   // All observations and inputs must share the same live OpenCode session.
-  const actions = await run(`
+  async function checkBackground() {
+    const actions = await run(`
     const decode = value => typeof value === "string" ? JSON.parse(value) : value;
     const launch = decode(await tools.desktop.launch({app:${JSON.stringify(appId)}}));
     if (launch.launch !== "reused") return launch;
@@ -168,29 +186,101 @@ try {
     const edit = (await observe()).elements.find(e => e.role === "${windows ? "Edit" : "AXTextField"}");
     return {click, stale, typed, key, value, scroll, text:edit.value};
   `)
-  const report = JSON.parse(actions)
-  assert.equal(report.stale?.code, "stale_snapshot", actions)
-  for (const result of [report.click, report.key, report.value, report.scroll, ...(!windows ? [report.typed] : [])]) {
-    assert.deepEqual(result.target, target)
-    assert.equal(result.mode, "background")
-    assert(!result.code && ["confirmed", "unverifiable"].includes(result.effect), actions)
-    assert.notEqual(result.route, "global_input")
+    const report = JSON.parse(actions)
+    assert.equal(report.stale?.code, "stale_snapshot", actions)
+    for (const result of [report.click, report.key, report.value, report.scroll, ...(!windows ? [report.typed] : [])]) {
+      assert.deepEqual(result.target, target)
+      assert.equal(result.mode, "background")
+      assert(!result.code && ["confirmed", "unverifiable"].includes(result.effect), actions)
+      assert.notEqual(result.route, "global_input")
+    }
+    if (windows) assert.equal(report.typed.effect, "refused")
+    const { A, B } = await pair.state()
+    assert.deepEqual(A, initial.A)
+    assert.equal(B.presses, 1)
+    assert.equal(B.arrows, 1)
+    assert.equal(B.text, windows ? "后台 579" : "中文")
+    assert.equal(report.text, B.text)
+    if (windows) assert(B.top! > 0)
+    else {
+      assert.equal(B.slider, 76)
+      assert.equal(B.wheels, 1)
+    }
+    console.log("PASS 同一 desktop 应用授权：六个后台工具、快照失效、B 窗回读及 A 窗隔离")
   }
-  if (windows) assert.equal(report.typed.effect, "refused")
-  const { A, B } = await pair.state()
-  assert.deepEqual(A, initial.A)
-  assert.equal(B.presses, 1)
-  assert.equal(B.arrows, 1)
-  assert.equal(B.text, windows ? "后台 579" : "中文")
-  assert.equal(report.text, B.text)
-  if (windows) assert(B.top! > 0)
+  if (!foreground) await checkBackground()
   else {
-    assert.equal(B.slider, 76)
-    assert.equal(B.wheels, 1)
+    const { A, B } = initial
+    configure(true, true)
+    await invoke("api", "post", "/api/location/reload")
+    await pair.state("front-A")
+    fronted = true
+    assert.equal((await helper.verify(apps, ids.A.windowId, signal))[0].focused, true, "未取得 A 窗焦点")
+    const setup = `
+      const target = ${JSON.stringify(target)};
+      const mode = "foreground";
+      const read = async (includeScreenshot=false) => {
+        const result = await tools.desktop.window_state({target, includeScreenshot});
+        return typeof result === "string" ? JSON.parse(result) : result;
+      };
+      const address = async label => {
+        const frame = await read();
+        return {target, mode, snapshotId:frame.snapshotId, elementToken:frame.elements.find(e => e.label === label).elementToken};
+      };`
+    const refused = await run(`${setup} return await tools.desktop.click(await address("Action-B"))`)
+    assert.equal(JSON.parse(refused).code, "target_focus_unconfirmed", refused)
+    assert.deepEqual(await pair.state(), { A, B })
+    console.log("PASS 同进程 A 窗置前时拒绝向 B 窗投递")
+
+    await pair.state("front-B")
+    const [front] = await helper.verify(apps, ids.B.windowId, signal)
+    assert.equal(front.focused, true, "前台验收需要 B 窗为当前焦点")
+    const output = await run(`${setup}
+      const current = await read();
+      if (!current.focused) return {code:"not_focused", current};
+      const click = await tools.desktop.click(await address("Action-B"));
+      const typed = await tools.desktop.type({...await address("Edit-B"), text:"字"});
+      const key = await tools.desktop.key({...await address("Edit-B"), combo:"shift+left"});
+      const frame = await read(true);
+      const scale = frame.image.width / ${ids.B.contentWidth};
+      const scroll = await tools.desktop.scroll({target, mode, snapshotId:frame.snapshotId,
+        x:Math.round(200*scale), y:Math.round(frame.image.height-35*scale), direction:"down", by:"line", amount:1});
+      return [click, typed, key, scroll].map(v => typeof v === "string" ? JSON.parse(v) : v)`)
+    const results = JSON.parse(output)
+    assert.equal(results.length, 4, output)
+    for (const result of results) {
+      assert.deepEqual(result.target, target)
+      assert.equal(result.mode, "foreground")
+      assert(!result.code && result.delivery?.mode !== "background", output)
+    }
+    const after = await pair.state()
+    assert.deepEqual(after.A, A)
+    assert.equal(after.B.presses, B.presses + 1)
+    assert(after.B.text.includes("字"), JSON.stringify(after.B))
+    assert.equal(after.B.shifted, B.shifted! + 1)
+    assert(after.B.wheels! > B.wheels!)
+    console.log("PASS 指定窗口前台点击、插入、组合键和滚动", results.map((r: {route: string}) => r.route))
+
+    await pair.state("cover")
+    const info = JSON.parse(await run(display))
+    await pair.state("uncover")
+    assert.equal(info.image?.coordinateSpace, "desktop-image", JSON.stringify(info))
+    assert(!info.snapshotId && !info.target)
+    const uri = answer.flatMap(m => Array.isArray(m.content) ? m.content : []).find(p => p.type === "image_url")?.image_url?.url
+    assert(uri && uri.startsWith("data:image/"))
+    const image = sharp(Buffer.from(uri.slice(uri.indexOf(",") + 1), "base64"))
+    const { width, height } = await image.metadata()
+    assert.equal(width, info.image.width)
+    assert.equal(height, info.image.height)
+    assert(Math.max(width, height) <= 1280)
+    for (const left of [0, width >> 1, width - 1]) {
+      const [r,g,b] = await image.clone().extract({ left, top: height >> 1, width: 1, height: 1 }).raw().toBuffer()
+      assert(Math.max(r,g,b) - Math.min(r,g,b) < 8 && r > 30 && r < 140, `遮罩颜色异常 ${r},${g},${b}`)
+    }
+    console.log(`PASS 主屏 ${width}×${height}，无窗口快照，边缘未混入蓝光`)
   }
-  console.log("PASS 同一 desktop 应用授权：六个后台工具、快照失效、B 窗回读及 A 窗隔离")
 } finally {
   server.kill()
   model.stop(true)
-  await pair.close()
+  await pair.close(fronted)
 }

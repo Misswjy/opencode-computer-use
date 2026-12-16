@@ -3,6 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p bin
-swiftc -O -o bin/cua-helper helper/main.swift -framework ApplicationServices -framework AppKit
+swiftc -O -o bin/cua-helper helper/main.swift helper/Glow.swift -framework ApplicationServices -framework AppKit
 codesign --force --sign - --identifier local.computer-use.helper bin/cua-helper
 echo "built: $(pwd)/bin/cua-helper"

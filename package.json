@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:desktop": "bun ./test/desktop/accept.ts",
+    "test:foreground": "bun ./test/desktop/accept.ts --foreground",
     "test:background": "bun ./test/desktop/background.ts",
     "test:typing": "bun ./test/desktop/typing.ts",
     "test:electron": "bun ./test/desktop/electron.ts"

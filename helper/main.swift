@@ -48,6 +48,21 @@ func identify(_ app: NSRunningApplication, query: String? = nil) -> [String: Any
     ]
 }
 
+// AX titles and rectangles are not unique, even within one application.
+@_silgen_name("_AXUIElementGetWindow")
+private func axWindowID(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+func isFocused(_ pid: pid_t, _ id: CGWindowID) -> Bool {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          AXIsProcessTrusted() else { return false }
+    var value: CFTypeRef?
+    let app = AXUIElementCreateApplication(pid)
+    guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+          let window = value, CFGetTypeID(window) == AXUIElementGetTypeID() else { return false }
+    var focused = kCGNullWindowID
+    return axWindowID(window as! AXUIElement, &focused) == .success && focused == id
+}
+
 // Check just the supplied CGWindowID. Window discovery and capture belong to the embedded Driver.
 func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
     guard let app = NSRunningApplication(processIdentifier: pid), var info = identify(app) else { return nil }
@@ -57,6 +72,7 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
           let record = records.first,
           record[kCGWindowNumber as String] as? CGWindowID == id,
           record[kCGWindowOwnerPID as String] as? pid_t == pid else { return nil }
+    info["focused"] = isFocused(pid, id)
     if let bounds = record[kCGWindowBounds as String] as? [String: Any],
        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), !rect.isEmpty {
         info["windowSize"] = ["width": rect.width, "height": rect.height]
@@ -73,6 +89,8 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
 }
 
 switch args.first {
+case "glow":
+    runGlow()
 case "status":
     respond(["accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess()])
 case "installed" where args.count == 2:
@@ -88,5 +106,5 @@ case "verify" where args.count == 2 || args.count == 3:
     let window = args.count == 3 ? args[2] : nil
     respond(["apps": pids.compactMap { verify($0, window: window) }])
 default:
-    respond(["code": "bad_args", "reason": "Expected status, installed, resolve or verify."])
+    respond(["code": "bad_args", "reason": "Expected status, installed, resolve, verify or glow."])
 }

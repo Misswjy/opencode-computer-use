@@ -80,7 +80,7 @@ export async function startPair(kind: PairKind = "native") {
   }
   return {
     cwd, appId, pid: pair.pid!, ids: await read<WindowInfo>(),
-    state(command: "state" | "resize" | "watch-edit" = "state") {
+    state(command: "state" | "resize" | "watch-edit" | "front-A" | "front-B" | "cover" | "uncover" = "state") {
       pair.stdin.write(`${command}\n`)
       return read<WindowState>()
     },
@@ -90,10 +90,10 @@ export async function startPair(kind: PairKind = "native") {
       controller.abort()
       pair.stdin.write("resume\n")
     },
-    async close() {
-      pair.stdin.end("quit\n")
+    async close(expectForeground = false) {
+      pair.stdin.end(expectForeground ? "quit-foreground\n" : "quit\n")
       const [status] = await finished
-      assert.equal(status, 0, "测试应用曾成为前台、窗口抢占焦点或测试程序异常退出")
+      assert.equal(status, 0, "测试应用的前台状态与预期不符或测试程序异常退出")
     },
   }
 }

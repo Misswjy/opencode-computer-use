@@ -50,6 +50,7 @@ function fixture(
       return { isError: false, degraded: false, structuredJson: windowJSON, text: "", images: [], rawJson: "" }
     },
     async getWindowState(input) { return state(input) },
+    async getDesktopState() { throw new Error("unexpected display capture") },
     async endSession({ session }) {
       events.push(`end:${session}`)
       return { session: session!, active: false }
@@ -130,6 +131,84 @@ test("reads, launch and all inputs use the same verified desktop permission and 
   }
   expect(verify).not.toHaveBeenCalled()
   expect(sessions).toHaveLength(0)
+})
+
+test("macOS foreground delivery checks both grants and keeps the verified window binding", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const { call, tools, assert, verify } = fixture({ callTool }, true)
+  expect(tools.screenshot).toBeDefined()
+  expect(tools.drag).toBeUndefined()
+  verify.mockResolvedValue([{ ...app, focused: true }])
+  const { snapshotId, focused } = data(await call("window_state", { target }))
+  expect(focused).toBe(true)
+  const input = { target, snapshotId, elementToken, mode: "foreground" }
+  for (const text of ["文".repeat(17), "🙂".repeat(9), "foo\nbar", "a\tb"]) {
+    expect(data(await call("type", { ...input, text }))).toMatchObject({
+      code: "foreground_unavailable", mode: "foreground", route: "none", effect: "refused",
+    })
+  }
+  for (const tool of ["set_value", "launch"])
+    expect(data(await call(tool, tool === "launch" ? { app: app.name, mode: "foreground" } : { ...input, value: "1" })).code).toBe("invalid_arguments")
+  const denial = new Error("foreground denied")
+  assert.mockResolvedValueOnce(undefined).mockRejectedValueOnce(denial)
+  await expect(call("click", input)).rejects.toBe(denial)
+  expect(assert).toHaveBeenNthCalledWith(2, expect.objectContaining({ action: "desktop", resources: [app.appId] }))
+  expect(assert).toHaveBeenNthCalledWith(3, expect.objectContaining({
+    action: "desktop_foreground", resources: [app.appId], save: [app.appId],
+    metadata: expect.objectContaining({ mode: "foreground", windowId: target.windowId }),
+  }))
+  expect(callTool).not.toHaveBeenCalled()
+  expect(data(await call("click", input)).mode).toBe("foreground")
+  expect(callTool).toHaveBeenCalledTimes(1)
+  const [name, json] = callTool.mock.calls[0]
+  expect(name).toBe("click")
+  expect(json).toContain(`"window_id":${target.windowId}`)
+  expect(JSON.parse(json)).toMatchObject({ target: { kind: "window", pid: target.pid }, delivery_mode: "foreground", element_token: elementToken })
+})
+
+test("foreground requires a fresh focused observation and stops if the window loses focus during approval", async () => {
+  const callTool = mock(async () => reply({}))
+  const { call, verify, assert } = fixture({ callTool }, true)
+  const input = { target, elementToken, mode: "foreground", combo: "left" }
+  const first = data(await call("window_state", { target }))
+  verify.mockResolvedValue([{ ...app, focused: true }])
+  expect(data(await call("key", { ...input, snapshotId: first.snapshotId })).code).toBe("target_focus_unconfirmed")
+  const fresh = data(await call("window_state", { target }))
+  assert.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+    verify.mockResolvedValueOnce([{ ...app, focused: false }])
+  })
+  const request = { ...input, snapshotId: fresh.snapshotId }
+  expect(data(await call("key", request))).toMatchObject({
+    mode: "foreground", effect: "refused", route: "none", code: "target_focus_unconfirmed",
+  })
+  expect(data(await call("key", request)).code).toBe("stale_snapshot")
+  expect(callTool).not.toHaveBeenCalled()
+})
+
+test("primary display capture has an independent grant and no input or snapshot capability", async () => {
+  const getDesktopState = mock(async () => ({
+    ...reply({ display: "primary", screenshot_width: 800, screenshot_height: 500, capture_id: "private" }),
+    images: [{ mimeType: "image/png", dataBase64: "aW1hZ2U=" }],
+  }))
+  const { call, assert, resolve } = fixture({ getDesktopState }, true)
+  const input = { mode: "foreground", display: "primary" }
+  expect(data(await call("screenshot", { ...input, display: "secondary" })).code).toBe("unsupported_display")
+  for (const bad of [{ display: "primary" }, { ...input, target }, { ...input, mode: "background" }])
+    expect(data(await call("screenshot", bad)).code).toBe("invalid_arguments")
+  expect(assert).not.toHaveBeenCalled()
+  const denial = new Error("display denied")
+  assert.mockRejectedValueOnce(denial)
+  await expect(call("screenshot", input)).rejects.toBe(denial)
+  expect(getDesktopState).not.toHaveBeenCalled()
+  const result = await call("screenshot", input)
+  expect(data(result)).toEqual({ ...input, image: { width: 800, height: 500, coordinateSpace: "desktop-image" } })
+  expect(assert).toHaveBeenCalledTimes(2)
+  expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "desktop_display", resources: ["primary"], save: ["primary"],
+  }))
+  expect(resolve).not.toHaveBeenCalled()
+  expect(getDesktopState).toHaveBeenCalledWith(expect.objectContaining({ maxImageDimension: 1280 }), expect.anything())
+  expect(data(await call("click", { target, snapshotId: "private", x: 1, y: 2 })).code).toBe("stale_snapshot")
 })
 
 test("ambiguous, sensitive and forged identities do not prompt or read window content", async () => {

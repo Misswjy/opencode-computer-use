@@ -87,7 +87,7 @@ export function inputCall(action: InputAction, snapshot: Snapshot, session: stri
   const { rawJSON } = JSON as JSON & { rawJSON(text: string): unknown }
   const window = { pid: snapshot.target.pid, window_id: rawJSON(snapshot.target.windowId) }
   const address = name === "set_value" ? window : { target: { kind: "window", ...window } }
-  const delivery = mac && name === "set_value" ? {} : { delivery_mode: "background" }
+  const delivery = mac && name === "set_value" ? {} : { delivery_mode: action.mode ?? "background" }
   return { name, json: JSON.stringify({ session, ...address, ...delivery, ...args }) }
 }
 

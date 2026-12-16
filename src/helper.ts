@@ -6,7 +6,7 @@ import { z } from "zod"
 import { checkCancelled, DesktopError } from "./errors"
 
 const execute = promisify(execFile)
-const binary = fileURLToPath(new URL(
+export const binary = fileURLToPath(new URL(
   process.platform === "win32" ? "../bin/cua-helper.exe" : "../bin/cua-helper", import.meta.url,
 ))
 
@@ -19,6 +19,7 @@ const identity = z.object({
 const running = identity.extend({
   pid: z.int().positive(),
   started: z.string().min(1),
+  focused: z.boolean().optional(),
   integrity: z.int().nullish(),
   hostIntegrity: z.int().nullish(),
   dpi: z.number().positive().nullish(),

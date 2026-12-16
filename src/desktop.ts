@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
+import type { Activity } from "./activity"
 import type { DesktopDriver } from "./driver"
 import { checkCancelled, DesktopError } from "./errors"
 import { helper, isSensitive, type App, type Identity } from "./helper"
@@ -32,6 +33,8 @@ const common = {
   snapshotId: name.describe("该窗口最新一次 desktop_window_state 返回的 snapshotId。投递后重新观察。"),
   mode: z.literal("background").optional(),
 }
+const interactive = { ...common, mode: z.enum(["background", "foreground"]).optional() }
+const screenshotInput = z.strictObject({ mode: z.literal("foreground"), display: z.literal("primary") })
 const pixel = z.int().nonnegative()
 const elementToken = name.describe("该快照 elements 中返回的控件令牌。")
 const location = { elementToken: elementToken.optional(), x: pixel.optional(), y: pixel.optional() }
@@ -44,29 +47,29 @@ const launchName = name.refine(value =>
 
 const launchInput = z.strictObject({ app: launchName })
 const clickInput = z.strictObject({
-  ...common, ...location, button: z.literal("left").optional(), count: z.literal(1).optional(),
+  ...interactive, ...location, button: z.literal("left").optional(), count: z.literal(1).optional(),
 })
-const typeInput = z.strictObject({ ...common, elementToken, text: text.min(1) })
+const typeInput = z.strictObject({ ...interactive, elementToken, text: text.min(1) })
 const valueInput = z.strictObject({ ...common, elementToken, value: text })
-const keyInput = z.strictObject({ ...common, elementToken, combo: name })
+const keyInput = z.strictObject({ ...interactive, elementToken, combo: name })
 const scrollInput = z.strictObject({
-  ...common, ...location, direction: z.enum(["up", "down", "left", "right"]),
+  ...interactive, ...location, direction: z.enum(["up", "down", "left", "right"]),
   amount: z.literal(1), by: z.enum(["line", "page"]),
 })
 
 // Only these operations are public. The internal test entry also exercises refused Driver paths.
-const backgroundTools = {
+const actionTools = {
   launch: {
     input: launchInput,
     description: "按应用名称或 appId 后台启动，优先复用已运行实例并返回窗口列表。不接受路径、PID 或启动参数。Windows 打包应用需先手动打开。window_not_ready 时重新列出窗口，不要重复启动。",
   },
   click: {
     input: clickInput,
-    description: "后台左键单击。优先用 elementToken；或使用最新窗口截图内的像素 x、y，不能混用。macOS Electron 仅接受令牌，Windows Chromium 不支持后台点击。",
+    description: "左键单击。优先用 elementToken；或使用最新窗口截图内的像素 x、y，不能混用。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
   },
   type: {
     input: typeInput,
-    description: "向指定编辑控件的插入点输入原文，不替换整个字段。仅 macOS 支持；网页控件可能拒绝。不要将插入请求改成赋值。",
+    description: "向指定编辑控件的插入点输入原文，不替换整个字段。仅 macOS 支持；网页控件可能拒绝。前台只接受单批普通文本（最多 16 个 UTF-16 单元，不含回车、换行或制表符）。不要将插入请求改成赋值。",
   },
   set_value: {
     input: valueInput,
@@ -78,11 +81,11 @@ const backgroundTools = {
   },
   scroll: {
     input: scrollInput,
-    description: "后台滚动一个单位，使用 elementToken 或最新窗口截图的像素 x、y。Windows 只支持可滚动控件令牌和 by=page。回读窗口确认实际位置。",
+    description: "滚动一个单位，使用 elementToken 或最新窗口截图的像素 x、y。Windows 只支持可滚动控件令牌和 by=page。回读窗口确认实际位置。",
   },
 }
 
-const backgroundInput = z.discriminatedUnion("tool", [
+const actionInput = z.discriminatedUnion("tool", [
   launchInput.extend({ tool: z.literal("launch") }),
   clickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
   typeInput.extend({ tool: z.literal("type"), ...location }),
@@ -100,7 +103,7 @@ const backgroundInput = z.discriminatedUnion("tool", [
   return !!input.elementToken || input.tool === "type"
 }, "定位只能使用一个 elementToken 或一对 x、y。")
 
-export type InputAction = Exclude<z.infer<typeof backgroundInput>, { tool: "launch" }>
+export type InputAction = Exclude<z.infer<typeof actionInput>, { tool: "launch" }>
 
 function waitForTurn(previous: Promise<void>, signal: AbortSignal): Promise<void> {
   checkCancelled(signal)
@@ -141,10 +144,11 @@ type Call = Pick<ToolContext, "signal" | "sessionID" | "id" | "messageID" | "age
 
 export function createDesktop(
   permission: Permission, driver: DesktopDriver | DesktopError, platform = helper,
-  disabledElectronDragApps: readonly string[] = [],
+  disabledElectronDragApps: readonly string[] = [], activity?: Activity,
 ) {
   const withDesktopLock = createDesktopMutex()
   const stop = new AbortController()
+  const mac = driver instanceof DesktopError ? process.platform === "darwin" : driver.macOS
 
   async function launch(client: DesktopDriver, id: string, app: Identity, running: App[], signal: AbortSignal) {
     const live = running.length ? running : await platform.resolve(app.appId, signal)
@@ -168,18 +172,54 @@ export function createDesktop(
     return client.windows(id, await platform.verify(current, undefined, signal), signal, "started")
   }
 
-  async function execute(tool: "windows" | "window_state" | "background", input: unknown, call: Call) {
+  async function execute(tool: "windows" | "window_state" | "action" | "screenshot", input: unknown, call: Call) {
     const signal = AbortSignal.any([call.signal, stop.signal])
     let action: InputAction | undefined
     let launchId: string | undefined
     try {
       checkCancelled(signal)
       if (driver instanceof DesktopError) throw driver
-      const parsed = ({ windows: windowsInput, window_state: windowInput, background: backgroundInput })[tool].safeParse(input)
+      const auth = {
+        sessionID: call.sessionID, agent: call.agent,
+        source: { type: "tool" as const, messageID: call.messageID, id: call.id },
+      }
+      function queued<T>(client: DesktopDriver, task: () => Promise<T>) {
+        return withDesktopLock(signal, () => task().finally(async () => {
+          if (signal.aborted) {
+            await activity?.end(call.sessionID)
+            await client.endSession(call.sessionID)
+          }
+          await activity?.finish()
+        }))
+      }
+      if (tool === "screenshot") {
+        const parsed = screenshotInput.safeParse(input)
+        if (!parsed.success) {
+          if (typeof input === "object" && input && "display" in input && input.display !== "primary")
+            throw new DesktopError("unsupported_display", "只支持主屏截图，不会转为截取其他屏幕。")
+          throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
+        }
+        await permission.assert({
+          ...auth, action: "desktop_display", resources: ["primary"], save: ["primary"],
+          metadata: { tool: "desktop_screenshot", mode: "foreground", display: "primary", notice: "读取整个主屏，包括其他应用的可见内容。" },
+        })
+        return await queued(driver, async () => {
+          await activity?.begin(call.sessionID, "foreground")
+          await activity?.hideForCapture()
+          return driver.screenshot(call.sessionID, signal)
+        })
+      }
+      const parsed = ({ windows: windowsInput, window_state: windowInput, action: actionInput })[tool].safeParse(input)
       if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
       const request = parsed.data
       const op = "tool" in request ? request.tool : tool
       if ("snapshotId" in request) action = request
+      const mode = action?.mode ?? "background"
+      if (mode === "foreground" && !mac)
+        throw new DesktopError("invalid_arguments", "当前平台仅支持后台操作。")
+      // Driver 0.76.2 posts additional key pairs for every 16 UTF-16 units and for control keys.
+      if (action?.tool === "type" && mode === "foreground" && (action.text.length > 16 || /[\r\n\t]/.test(action.text)))
+        throw new DesktopError("foreground_unavailable", "前台插入只支持单批普通文本，已停止投递。")
       const target = "target" in request ? request.target : undefined
       const query = String("app" in request ? request.app : request.target.pid)
       const apps = await platform.resolve(query, signal)
@@ -206,39 +246,44 @@ export function createDesktop(
         throw new DesktopError("background_unavailable", "已为该应用关闭 Electron 主进程脚本拖拽。")
 
       // Asking must not hold the desktop lock. Propagate OpenCode permission rejections unchanged.
-      await permission.assert({
-        sessionID: call.sessionID, agent: call.agent,
-        source: { type: "tool", messageID: call.messageID, id: call.id },
-        action: "desktop", resources: [app.appId], save: [app.appId],
-        metadata: {
-          tool: `desktop_${op}`, mode: "background", app: app.name, appId: app.appId,
-          pid: target?.pid ?? (apps.length === 1 ? apps[0].pid : undefined), windowId: target?.windowId,
-          includeScreenshot: "includeScreenshot" in request && request.includeScreenshot === true,
-          ...(electronDrag && { electronDrag: "该动作可能通过 Node Inspector 在目标应用主进程中执行脚本。" }),
-        },
-      })
+      const metadata = {
+        tool: `desktop_${op}`, mode, app: app.name, appId: app.appId,
+        pid: target?.pid ?? (apps.length === 1 ? apps[0].pid : undefined), windowId: target?.windowId,
+        includeScreenshot: "includeScreenshot" in request && request.includeScreenshot === true,
+        ...(electronDrag && { electronDrag: "该动作可能通过 Node Inspector 在目标应用主进程中执行脚本。" }),
+      }
+      const grant = { ...auth, resources: [app.appId], save: [app.appId] }
+      await permission.assert({ ...grant, action: "desktop", metadata })
+      if (mode === "foreground") {
+        checkCancelled(signal)
+        await permission.assert({
+          ...grant, action: "desktop_foreground",
+          metadata: { ...metadata, notice: "前台操作可能移动真实鼠标、使用键盘或改变焦点。" },
+        })
+      }
 
       async function dispatch(client: DesktopDriver) {
         if (op === "launch") {
+          await activity?.begin(call.sessionID, "background")
           launchId = app.appId
           return launch(client, call.sessionID, app, apps, signal)
         }
+        if (mode === "foreground") await activity?.begin(call.sessionID, mode)
         const verified = await platform.verify(apps, target?.windowId, signal)
         checkCancelled(signal)
+        if (mode === "background" && target) await activity?.begin(call.sessionID, mode)
         if (action) return client.input(call.sessionID, verified[0], action, signal)
         return "target" in request
           ? client.windowState(call.sessionID, verified[0], request, signal)
           : client.windows(call.sessionID, verified, signal)
       }
-      return await withDesktopLock(signal, () =>
-        dispatch(driver).finally(async () => {
-          if (signal.aborted) await driver.endSession(call.sessionID)
-        }))
+      return await queued(driver, () => dispatch(driver))
     } catch (error) {
+      await activity?.end(call.sessionID)
       if (signal.aborted && (error as Error).name === "AbortError") error = new DesktopError("cancelled", "桌面操作已取消。")
       if (!(error instanceof DesktopError)) throw error
       return { content: JSON.stringify({
-        ...(action && { target: action.target, mode: "background", effect: "refused", route: "none" }),
+        ...(action && { target: action.target, mode: action.mode ?? "background", effect: "refused", route: "none" }),
         ...(launchId && { appId: launchId, mode: "background" }),
         ...(launchId && (error.code === "cancelled" || error.code === "timeout") && {
           effect: "unverifiable", next: "请先列出该应用的窗口核实启动结果，不要自动重启。",
@@ -249,12 +294,12 @@ export function createDesktop(
   }
 
   return {
-    background: (input: unknown, call: Call) => execute("background", input, call),
+    background: (input: unknown, call: Call) => execute("action", input, call),
 
     register(editor: Pick<ToolEditor, "namespace" | "add">) {
       editor.namespace({
         name: "desktop",
-        description: "按应用授权，后台观察和操作指定窗口。先选窗口再读快照，逐步操作并回读。效果未知时禁止自动重放或切换前台。",
+        description: "按应用授权，默认后台观察和操作指定窗口。先选窗口再读快照，逐步操作并回读。效果未知时禁止自动重放或切换前台。",
       })
       const options = { namespace: "desktop", codemode: true }
       editor.add({
@@ -275,21 +320,30 @@ export function createDesktop(
         },
         execute: (input, call) => execute("window_state", input, call),
       })
-      for (const [tool, definition] of Object.entries(backgroundTools)) {
+      if (mac) editor.add({
+        name: "screenshot", options,
+        description: "经独立授权，仅观察整个主屏，可能包含其他应用。返回 desktop-image，不能用于窗口输入。只需目标窗口时使用 window_state。",
+        input: z.toJSONSchema(screenshotInput, { target: "draft-7" }),
+        execute: (input, call) => execute("screenshot", input, call),
+      })
+      for (const [tool, definition] of Object.entries(actionTools)) {
         const positioned = tool === "click" || tool === "scroll"
+        const supportsForeground = tool !== "set_value" && tool !== "launch"
+        const schema = supportsForeground && !mac ? definition.input.extend({ mode: common.mode }) : definition.input
         editor.add({
-          name: tool, options, description: definition.description,
+          name: tool, options, description: definition.description + (mac && supportsForeground
+            ? " 默认后台。仅用户同意接管且目标窗口已置前并重新观察为 focused:true 时，显式传 mode:foreground。" : ""),
           input: {
-            ...z.toJSONSchema(definition.input, { target: "draft-7" }),
+            ...z.toJSONSchema(schema, { target: "draft-7" }),
             ...(positioned && { oneOf: [
               { required: ["elementToken"], not: { anyOf: [{ required: ["x"] }, { required: ["y"] }] } },
               { required: ["x", "y"], not: { required: ["elementToken"] } },
             ] }),
           },
           execute: async (input, call) => {
-            const parsed = definition.input.safeParse(input)
+            const parsed = schema.safeParse(input)
             if (!parsed.success) return { content: JSON.stringify({ code: "invalid_arguments", reason: parsed.error.issues[0].message }) }
-            return execute("background", { ...parsed.data, tool }, call)
+            return execute("action", { ...parsed.data, tool }, call)
           },
         })
       }

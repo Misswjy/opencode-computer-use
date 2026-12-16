@@ -1,26 +1,31 @@
 import { Plugin } from "@opencode/plugin"
+import { Activity } from "./src/activity"
 import { createDesktop } from "./src/desktop"
 import { loadDriver } from "./src/driver"
 
 export default Plugin.define({
   id: "computer-use",
   async setup(ctx) {
-    const desktop = createDesktop(ctx.permission, await loadDriver())
+    const activity = process.platform === "darwin" ? new Activity() : undefined
+    const desktop = createDesktop(ctx.permission, await loadDriver(), undefined, [], activity)
     await ctx.tool.transform(desktop.register).catch(async error => {
       await desktop.dispose()
       throw error
     })
 
+    const hook = activity && await ctx.tool.hook("execute.before", event => activity.before(event))
     const subscription = new AbortController()
     const events = ctx.event.subscribe({
       signal: subscription.signal,
       types: [
         "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
-        "session.idle", "session.deleted",
+        "session.idle", "session.deleted", "permission.asked",
       ],
     })
     const watching = (async () => {
       for await (const event of events) {
+        await activity?.end(event.data.sessionID)
+        if (event.type === "permission.asked") continue
         await desktop.endSession(event.data.sessionID).catch(() => console.error("[computer-use] Driver session cleanup failed"))
       }
     })().catch(error => {
@@ -29,7 +34,7 @@ export default Plugin.define({
 
     return async () => {
       subscription.abort()
-      await Promise.all([watching, desktop.dispose()])
+      await Promise.all([watching, hook?.dispose(), desktop.dispose()]).finally(() => activity?.close())
     }
   },
 })

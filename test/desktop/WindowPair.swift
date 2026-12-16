@@ -20,6 +20,7 @@ final class WindowPair: NSObject, NSApplicationDelegate {
     var shifted = [0, 0]
     var appKitActivations = 0
     var becameForeground = false
+    var cover: NSWindow?
 
     func applicationDidBecomeActive(_ notification: Notification) {
         // A background AXPress can make the window key inside AppKit without fronting the app.
@@ -27,9 +28,9 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() { becameForeground = true }
     }
 
-    func finish() -> Never {
+    func finish(expectForeground: Bool = false) -> Never {
         fputs("AppKit 激活通知：\(appKitActivations) 次，测试应用曾成为系统前台：\(becameForeground)\n", stderr)
-        exit(becameForeground ? 1 : 0)
+        exit(becameForeground == expectForeground ? 0 : 1)
     }
 
     func show(_ id: String, on screen: NSScreen) -> [String: Any] {
@@ -80,6 +81,34 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         FileHandle.standardOutput.write(data + Data([10]))
     }
 
+    // Only the opt-in foreground test may bring the fixture forward.
+    func command(_ command: String) {
+        switch command {
+        case "resize":
+            var rect = windows[1].frame
+            rect.size.width -= 80
+            windows[1].setFrame(rect, display: true)
+        case "front-A", "front-B":
+            let index = command == "front-A" ? 0 : 1
+            NSApp.activate(ignoringOtherApps: true)
+            windows[index].makeKeyAndOrderFront(nil)
+            windows[index].makeFirstResponder(edits[index])
+        case "cover":
+            // Present a uniform test surface for primary-display and overlay exclusion checks.
+            let window = NSWindow(contentRect: NSScreen.screens[0].frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+            window.backgroundColor = .darkGray
+            window.ignoresMouseEvents = true
+            window.orderFrontRegardless()
+            cover = window
+        case "uncover":
+            cover?.orderOut(nil)
+            cover = nil
+        default: break
+        }
+        report(state(0), state(1))
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
             object: nil, queue: .main) { note in
@@ -98,15 +127,12 @@ final class WindowPair: NSObject, NSApplicationDelegate {
         }
         report(a, b)
         DispatchQueue.global().async {
-            while let command = readLine(), command == "state" || command == "resize" {
-                DispatchQueue.main.sync {
-                    if command == "resize" {
-                        var rect = self.windows[1].frame
-                        rect.size.width -= 80
-                        self.windows[1].setFrame(rect, display: true)
-                    }
-                    self.report(self.state(0), self.state(1))
+            while let command = readLine(), command != "quit" {
+                if command == "quit-foreground" {
+                    DispatchQueue.main.async { self.finish(expectForeground: true) }
+                    return
                 }
+                DispatchQueue.main.sync { self.command(command) }
             }
             DispatchQueue.main.async { self.finish() }
         }

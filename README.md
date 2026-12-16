@@ -2,7 +2,7 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。按应用授权，在后台启动应用、观察指定窗口并操作控件。
 
-**当前提供 8 个工具：2 个观察工具和 6 个后台操作工具。** macOS Apple Silicon 已通过 OpenCode 2.5.1 服务的读写验收；Windows 11 x64 已验证服务读取及独立进程中的部分后台动作，新增工具的服务验收待补。
+**macOS 提供 9 个工具**：窗口观察和后台操作共 8 个，另有独立的主屏截图。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 目前提供 8 个工具，已验证服务读取及独立进程中的部分后台动作，前台操作和蓝光待实现。
 
 设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。Cua Driver 是唯一执行引擎，旧版工具接口已移除。
 
@@ -38,18 +38,20 @@ bun install --frozen-lockfile
 
 ## 加载与授权
 
-在 OpenCode 的 `opencode.json` 或 `opencode.jsonc` 中合并以下配置，路径指向构建好的**插件目录**。macOS 示例路径为 `file:///Users/me/opencode-computer-use`。
+在 OpenCode 的 `opencode.json` 或 `opencode.jsonc` 中合并以下配置，路径指向构建好的**插件目录**。Windows 示例路径为 `file:///C:/opencode-computer-use`。
 
 ```json
 {
-  "plugins": ["file:///C:/opencode-computer-use"],
+  "plugins": ["file:///Users/me/opencode-computer-use"],
   "permissions": [
-    { "action": "desktop", "resource": "*", "effect": "ask" }
+    { "action": "desktop", "resource": "*", "effect": "ask" },
+    { "action": "desktop_foreground", "resource": "*", "effect": "ask" },
+    { "action": "desktop_display", "resource": "primary", "effect": "ask" }
   ]
 }
 ```
 
-插件 ID 为 `computer-use`。若已放在自动发现的插件目录中，只需配置权限。**启动、观察和后台输入共用 `desktop` 应用授权。** 每次调用都由 OpenCode 按规则决定是否询问。之前保存的允许或拒绝规则也适用于新增的后台工具；选择“仅本次”只授权当前调用。授权资源是已核实的 `appId`：
+插件 ID 为 `computer-use`。若已放在自动发现的插件目录中，只需配置权限。**启动、观察和后台输入共用 `desktop` 应用授权。** 过去保存的应用规则也适用于后台操作。macOS 前台输入额外检查 `desktop_foreground`，主屏截图只检查 `desktop_display`。请显式配置以上两条新规则：OpenCode 的通配允许规则也会匹配插件权限。每次调用都由 OpenCode 按规则决定是否询问。应用权限的资源是已核实的 `appId`：
 
 | 平台 | 资源 |
 |---|---|
@@ -68,13 +70,14 @@ bun install --frozen-lockfile
 | `desktop_windows` | 必填 `app`，支持运行中的应用名称、`appId` 或 PID。返回每个窗口的 `target`、标题、宽高、可见和最小化状态。 |
 | `desktop_window_state` | 必填 `target`。默认读取 AX / UIA 树；可选 `query`、`maxDepth`、`maxElements`。设置 `includeScreenshot: true` 同时取图，再设置 `includeTree: false` 则只取图。 |
 | `desktop_launch` | `app` 为应用名称或 `appId`，优先复用运行中的实例并列出窗口。Windows 打包应用须先手动打开。不接受 PID、裸路径或启动参数。 |
-| `desktop_click` | 左键单击，指定 `elementToken` 或窗口截图像素 `x,y`。macOS Electron 仅支持令牌，Windows Chromium 拒绝后台点击。 |
+| `desktop_click` | 左键单击，指定 `elementToken` 或窗口截图像素 `x,y`。macOS Electron 后台仅支持令牌，Windows Chromium 拒绝后台点击。 |
 | `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`。仅 macOS 支持，网页输入框可能拒绝。 |
 | `desktop_set_value` | 用 `elementToken` 指定控件，以字符串 `value` 替换整个值。支持滑块等控件；macOS 原生单行文本框暂不支持。 |
 | `desktop_key` | 指定 `elementToken` 和 `combo`，如 `left`、`return`。macOS 还支持 `shift+left` 等组合键，Windows 仅支持单键。 |
 | `desktop_scroll` | 指定 `elementToken` 或窗口截图像素 `x,y`，`direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 仅支持可滚动控件令牌和 `page`。 |
+| `desktop_screenshot` | 仅 macOS。必须指定 `mode:"foreground", display:"primary"`，返回整个主屏的 `desktop-image`，可能包含其他应用。没有窗口快照，不能用于输入。 |
 
-点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`，`mode` 可省略或设为 `"background"`。控件令牌和坐标不能混用。拖拽、前台接管和主屏截图尚未开放。
+点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`。省略 `mode` 即后台操作。控件令牌和坐标不能混用。拖拽尚未开放。
 
 ```text
 desktop_windows(app="计算器")
@@ -88,6 +91,14 @@ desktop_window_state(target=<同一 target>, includeScreenshot=true)
 - `elements` 包含可定位的控件及其 `elementToken`，`observations` 包含只读文本等信息。默认最多 120 个节点，文本预算约 30 KB。若 `truncated` 为 `true`，可用 `query` 缩小范围；若 `degraded` 为 `true`，请结合截图核实。
 - 每次读取都会生成新的 `snapshotId`，即使只截图也会替换本会话内该窗口的上次快照。截图以文件内容返回，最长边 1280 像素，以约 80 KB 为压缩目标。`image.coordinateSpace` 为 `window-image`，原点是窗口图像左上角。
 - `window_not_ready` 表示应用暂无可用窗口；`target_changed` 时请重新列出窗口。窗口截图不可用时不会自动还原窗口。`driver_unavailable` 会列出宿主架构和所需包版本，请在对应平台重新检查依赖。
+
+### macOS 前台操作和蓝光
+
+后台操作失败时先回读。用户同意接管并将指定窗口置前后，重新调用 `desktop_window_state`，确认 `focused:true`，再向 `click`、`type`、`key` 或 `scroll` 显式传入 `mode:"foreground"`。前台输入可能移动鼠标或使用真实键盘。前台插入限一批普通文本（最多 16 个 UTF-16 单元，不含回车、换行、Tab）。
+
+插件在获得授权并排队后重新核对系统前台 PID 和 AX 焦点窗口。另一个同应用窗口也会触发 `target_focus_unconfirmed`，需要回到目标窗口重新观察。插件不自动切前台或重放后台动作。
+
+屏幕边缘的柔和蓝光表示后台活动，较亮的蓝光表示前台操作或主屏观察。连续操作间保持提示，切换工具、等待授权或会话结束时淡出。主屏截图采集期间暂时隐藏蓝光。
 
 ## 开发与验证
 
@@ -104,6 +115,7 @@ bun run test:background
 ```
 
 - `test:desktop` 启动隔离的 OpenCode 服务和本地模型响应桩，验证共享授权拒绝和允许、Code Mode 读写、双窗口控件及截图、重载、快照失效和应用回读。若 `opencode` 不在 PATH，将 CLI 可执行文件的绝对路径作为第一个参数传入。接入副屏时 B 窗口放在副屏；缺少副屏、Retina 或 Windows 100% / 150% 混合 DPI 时会打印对应的 `SKIP`。
+- `bun run test:foreground` 仅在 macOS 主动运行，会使用真实键鼠。使用独立测试进程验证同应用错窗拒绝和指定窗口前台操作；临时用灰色测试板覆盖主屏，核对模型桩收到的主屏截图及边缘颜色。测试中请暂停键鼠操作。
 - `test:background` 在独立 Bun 进程中调用已注册的工具，操作测试程序的 B 窗口，核对应用回调、控件回读和 A 窗口状态。Windows 分别运行 WinForms 与 WPF，包含长文本赋值中断；macOS 使用 AppKit，需另核对运行 Bun 的宿主权限。AppKit 内部激活通知只计数；若 NSWorkspace 确认测试应用成为系统前台，验收失败。
 - macOS 真实并行输入：运行 `bun run test:typing`，在专用窗口中用英文输入法手打 `1234567890`，连续重复 30 秒。首个数字开始计时，不回车、不粘贴、不移动鼠标。脚本比对按键和文本，核对后台操作回读。前台编辑器失焦、鼠标移动或后台窗口置前均判失败。详见 [macOS 验收记录](./docs/rewrite-plan.md#macos-真机验收2026-12-16)。
 - Windows 上，若已安装 .NET 10 x64 SDK，可用 `bun run test:background --winui` 单独验证 WinUI 3。首次运行从 NuGet 还原依赖，测试程序构建到临时目录。
@@ -112,7 +124,7 @@ bun run test:background
 
 `bun test` 不会启动这些窗口。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
-`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、窗口观察与快照，`src/actions.ts` 负责后台动作的参数和结果映射。平台 helper 负责身份、窗口尺寸及权限核对。构建产物位于 `bin/`。
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点，配合 `src/activity.ts` 绘制蓝光。构建产物位于 `bin/`。
 
 历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [蓝光设计](./docs/activity-glow.md)
 

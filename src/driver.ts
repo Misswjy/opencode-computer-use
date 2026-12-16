@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import type {
-  CuaDriverLike, MacOsPermissionStatus, WindowElement, WindowObservation, WindowStateOutput,
+  CuaDriverLike, MacOsPermissionStatus, ToolResult, WindowElement, WindowObservation, WindowStateOutput,
 } from "@trycua/cua-driver"
 import type { InputAction, Target, WindowRequest } from "./desktop"
 import type { App, Identity } from "./helper"
@@ -13,7 +13,7 @@ const MAX_DIMENSION = 1280
 const TREE_BYTES = 30 * 1024
 const ACTIVE_SESSION = 0 // SessionLifecycleState.Active, without eagerly importing the native binding.
 
-type Client = Pick<CuaDriverLike, "startSession" | "getSession" | "endSession" | "callTool" | "getWindowState" | "shutdown"> & {
+type Client = Pick<CuaDriverLike, "startSession" | "getSession" | "endSession" | "callTool" | "getWindowState" | "getDesktopState" | "shutdown"> & {
   uniffiDestroy?(): void
 }
 
@@ -22,6 +22,7 @@ export type Snapshot = {
   driverId?: string
   target: Target
   started: string
+  focused?: boolean
   dpi?: number | null
   size?: { width: number; height: number }
   tokens: Map<string, { role: string; password: boolean; disabled: boolean; emptyEdit: boolean; scrollable: boolean; web: boolean }>
@@ -134,10 +135,9 @@ function projectTree(state: WindowStateOutput, limit: number) {
   }
 }
 
-async function windowImage(state: WindowStateOutput) {
-  const source = state.images[0]
-  const width = state.screenshotWidth
-  const height = state.screenshotHeight
+async function captureImage<Space extends "window-image" | "desktop-image">(
+  source: ToolResult["images"][number] | undefined, width: number | undefined, height: number | undefined, coordinateSpace: Space,
+) {
   if (!source || !width || !height) return
   if (Math.max(width, height) > MAX_DIMENSION) throw new DesktopError("coordinate_mismatch", "Driver 截图超出请求尺寸。")
   let { dataBase64, mimeType } = source
@@ -149,10 +149,10 @@ async function windowImage(state: WindowStateOutput) {
     mimeType = "image/jpeg"
   }
   return {
-    image: { width, height, coordinateSpace: "window-image" as const },
+    image: { width, height, coordinateSpace },
     file: {
       type: "file" as const, mime: mimeType, uri: `data:${mimeType};base64,${dataBase64}`,
-      name: mimeType === "image/jpeg" ? "window.jpg" : "window.png",
+      name: `${coordinateSpace === "window-image" ? "window" : "primary"}.${mimeType === "image/jpeg" ? "jpg" : "png"}`,
     },
   }
 }
@@ -161,6 +161,28 @@ export class DesktopDriver {
   private readonly sessions = new Map<string, Session>()
 
   constructor(private readonly client: Client, private readonly macPermissions?: () => MacOsPermissionStatus) {}
+
+  get macOS() { return !!this.macPermissions }
+
+  async screenshot(id: string, signal: AbortSignal) {
+    if (!this.macPermissions?.().screenRecording)
+      throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少屏幕录制权限。")
+    const session = await this.session(id, signal)
+    checkCancelled(signal)
+    const result = await this.client.getDesktopState({
+      session: session.name, maxImageDimension: MAX_DIMENSION,
+    }, { signal }).catch(mapFailure)
+    checkCancelled(signal)
+    if (result.isError) throw driverError(result.text, result.errorCode)
+    const data = JSON.parse(result.structuredJson ?? "{}")
+    if (data.display !== "primary") throw new DesktopError("unsupported_display", "无法确认截图来自主屏。")
+    const capture = await captureImage(result.images[0], data.screenshot_width, data.screenshot_height, "desktop-image")
+    checkCancelled(signal)
+    if (!capture) throw new DesktopError("driver_error", "未取得主屏图像。")
+    // Do not publish the SDK desktop capture ID or mint a window snapshot for this image.
+    const text = JSON.stringify({ mode: "foreground", display: "primary", image: capture.image })
+    return { content: [{ type: "text" as const, text }, capture.file] }
+  }
 
   private async session(id: string, signal: AbortSignal) {
     checkCancelled(signal)
@@ -266,7 +288,8 @@ export class DesktopDriver {
 
     const tree = includeTree ? projectTree(state, maxElements) : undefined
     const invalidFrame = includeScreenshot && state.screenshotFrameValid === false
-    const capture = includeScreenshot && !invalidFrame ? await windowImage(state) : undefined
+    const capture = includeScreenshot && !invalidFrame
+      ? await captureImage(state.images[0], state.screenshotWidth, state.screenshotHeight, "window-image") : undefined
     checkCancelled(signal)
     let screenshotError: string | undefined
     if (includeScreenshot && !capture) {
@@ -277,12 +300,12 @@ export class DesktopDriver {
     // Screenshot-only reads may reuse the Driver's tree ID. Issue a fresh observation either way.
     const snapshotId = `obs-${randomUUID()}`
     session.snapshots.set(key, {
-      id: snapshotId, driverId: state.snapshotId, target, started: app.started, dpi: app.dpi,
+      id: snapshotId, driverId: state.snapshotId, target, started: app.started, dpi: app.dpi, focused: app.focused,
       // macOS only supplies windowBounds when a screenshot frame was captured.
       size: state.windowBounds ?? app.windowSize ?? undefined, tokens: tree?.tokens ?? new Map(), image: capture?.image,
     })
     const text = JSON.stringify({
-      target, snapshotId, treeSource: tree ? (this.macPermissions ? "AX" : "UIA") : undefined,
+      target, snapshotId, focused: app.focused, treeSource: tree ? (this.macPermissions ? "AX" : "UIA") : undefined,
       ...tree?.data, image: capture?.image, screenshotError,
     })
     return { content: capture ? [{ type: "text" as const, text }, capture.file] : text }
@@ -302,18 +325,22 @@ export class DesktopDriver {
 
   async input(id: string, app: App, action: InputAction, signal: AbortSignal) {
     checkCancelled(signal)
-    const { target, snapshotId } = action
+    const { target, snapshotId, mode = "background" } = action
     const snapshot = this.snapshot(id, app, target.windowId, snapshotId)
     const session = this.sessions.get(id)!
     if (this.macPermissions && !this.macPermissions().accessibility)
       throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少辅助功能权限。")
+    if (mode === "foreground" && (!this.macOS || !snapshot.focused || !app.focused)) {
+      session.snapshots.delete(windowKey(app.pid, target.windowId))
+      throw new DesktopError("target_focus_unconfirmed", "请将指定窗口置前并重新观察，确认 focused 为 true 后再操作。")
+    }
     if (!app.windowSize || !snapshot.size || app.dpi == null)
       throw new DesktopError("stale_snapshot", "无法核对窗口尺寸与 DPI，请重新观察。")
     if (!this.macPermissions && (app.hostIntegrity == null || app.integrity == null))
       throw new DesktopError("system_permission_missing", "无法核对宿主与目标进程的完整性级别。")
     if (app.integrity != null && app.hostIntegrity != null && app.integrity > app.hostIntegrity)
       throw new DesktopError("background_uipi_blocked", "目标进程完整性级别高于宿主，停止后台输入。")
-    if (this.macPermissions && app.electron && action.tool === "click" && !action.elementToken)
+    if (mode === "background" && this.macPermissions && app.electron && action.tool === "click" && !action.elementToken)
       throw new DesktopError("background_unavailable", "macOS Electron 后台像素点击可能改变窗口焦点，请使用控件令牌。")
     if (!this.macPermissions && action.tool === "click") {
       if (!app.windowClass)
@@ -337,7 +364,7 @@ export class DesktopDriver {
       return { route: "unknown", ...inputFailure(error.inner?.message || "未能确认 Driver 投递结果。", code) }
     })
     const outcome = signal.aborted ? { ...result, ...uncertain("cancelled", "调用已中断，已发送的动作可能生效。") } : result
-    return { content: JSON.stringify({ mode: "background", target, ...outcome }) }
+    return { content: JSON.stringify({ mode, target, ...outcome }) }
   }
 
   async endSession(id: string) {

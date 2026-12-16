@@ -1,6 +1,6 @@
 # OpenCode Computer Use 重写方案：后台优先的 macOS 与 Windows 桌面操作
 
-**状态：已注册 8 个工具，macOS 已通过后台操作服务验收，Windows 待补读写联测。** 两端共用 `desktop` 应用授权，提供窗口列表、窗口状态、启动、单击、插入、赋值、按键和滚动。平台限制见 [README](../README.md#使用)。Cua Driver 是唯一的桌面操作引擎。
+**状态：macOS 已进入 P3，提供 9 个工具；Windows 暂停在 P2，提供 8 个工具。** 两端后台操作共用 `desktop` 应用授权。macOS 新增显式前台模式、独立主屏截图和会话蓝光。平台限制见 [README](../README.md#使用)。Cua Driver 是唯一的桌面操作引擎。
 
 ## 1. 用户体验与核心决策
 
@@ -27,6 +27,13 @@
 - [蓝光实验](./activity-glow.md)：OpenCode 2.5.1 的工具 Hook 能识别 Code Mode 内部调用。进度说明的首帧已验证，最终回复首帧和不同传输方式仍需验证。
 
 **两端都要在真实 OpenCode 服务中验收。** 独立运行时能加载 SDK、系统前台 PID 不变、Driver 报告已投递，分别不足以证明插件能加载、用户打字不丢键、业务操作已完成。前台投递和执行中取消也需分别实测。
+
+### macOS P3 首轮验收（2026-12-16）
+
+- **权限和窗口。** 在 OpenCode 2.5.1 服务中允许测试应用的 `desktop` 后，分别拒绝 `desktop_foreground` 和 `desktop_display`，两者均未投递。独立放行这两项后，A 窗置前时发给 B 窗的点击返回 `target_focus_unconfirmed`。B 窗置前并重新观察后，按钮点击、中文插入、Shift+左方向键和单次滚动均由应用回读确认，A 窗状态未变。点击报告 `accessibility`，其余三项报告 `global_input`。
+- **焦点限制。** 同一 AppKit 实例先完成整套后台操作再切换前台时，遇到 B 窗焦点无法确认，插件停止输入。`bun run test:foreground` 使用独立实例验证前台路径；前后台连续切换仍需进一步排查。
+- **主屏和蓝光。** 主屏返回 `1279×827`、`desktop-image`，没有窗口快照。另在双屏上验证亮度切换、13 秒续期、隐藏与恢复，灰色测试板截图未混入蓝光。详见[实测记录](./activity-glow.md#落地与验收)。
+- **待验收。** 前台拖拽、带修饰键的点击、长文本以及执行中取消尚未完成验收。当前不注册拖拽、不接受点击修饰键。前台插入按 0.76.2 的 [Unicode 批次大小](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-macos/src/input/keyboard.rs#L165-L204)限制为 16 个 UTF-16 单元，不接受会拆成独立键的回车、换行、Tab。
 
 ### macOS 真机验收（2026-12-16）
 
@@ -113,7 +120,7 @@ OpenCode / Code Mode → desktop_* 工具
 
 ## 4. 工具设计
 
-两端在 `desktop` 命名空间规划 **10 个工具**，当前开放其中 8 个。`desktop_drag` 因取消后仍继续投递而未注册；`desktop_screenshot` 和显式前台模式属于 P3。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
+两端在 `desktop` 命名空间规划 **10 个工具**。`desktop_drag` 因后台取消后仍继续投递、前台取消未验证而未注册；`desktop_screenshot` 和显式前台模式暂限 macOS。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
 
 ### 4.1 应用与窗口
 
@@ -141,7 +148,7 @@ OpenCode / Code Mode → desktop_* 工具
 | `desktop_scroll` | `direction,amount:1,by`，定位用 `elementToken` 或 `x,y` | macOS 按行或页滚动；Windows 仅支持对可滚动控件令牌翻一页 |
 | `desktop_drag` | `fromX,fromY,toX,toY`，可选 `durationMs,button,modifiers` | 两端点来自同一窗口截图。带修饰键的拖拽只开放已验证的前台组合；不支持跨窗口或跨应用拖放 |
 
-所有输入都要求 `target` 和 `snapshotId`，当前 `mode` 仅可省略或设为 `"background"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
+所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。macOS 点击、插入、按键和滚动还接受显式 `mode:"foreground"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
 
 `desktop_type` 和 `desktop_key` 必须提供控件令牌。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
 
@@ -216,7 +223,7 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 
 后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并将目标窗口置前后，插件要求重新观察，再发起**新的**前台调用。
 
-执行前核对实际前台窗口：macOS 核对活动应用及焦点窗口，Windows 用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID。同一应用的另一个窗口也不算匹配。Driver 可能短暂激活目标并尝试恢复焦点，不承诺恢复成功。插件不调用 `bring_to_front` 持续置前。
+执行前核对实际前台窗口：macOS 在观察和投递前都核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号（通过 `_AXUIElementGetWindow` 获取）。任一核对失败则拒绝并消耗旧快照。Windows 计划用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID。同一应用的另一个窗口也不算匹配。Driver 可能短暂激活目标并尝试恢复焦点，不承诺恢复成功。插件不调用 `bring_to_front` 持续置前。
 
 ### 5.3 排队与投递
 
