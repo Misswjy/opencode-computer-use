@@ -112,6 +112,8 @@ bun install --frozen-lockfile
 
 点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`。省略 `mode` 即后台操作。控件令牌和坐标不能混用。拖拽尚未开放。
 
+仓库附带配套技能 [`skills/computer-use/SKILL.md`](./skills/computer-use/SKILL.md)，约定“控件树优先、必要时截图、操作后回读”的工作流。将 `skills/computer-use` 复制到 OpenCode 全局或项目的 `skills/` 目录即可使用，步骤见[安装配套技能](./docs/macos.md#安装配套技能)。
+
 ```text
 desktop_windows(app="计算器")
 desktop_window_state(target=<选中的 target>)

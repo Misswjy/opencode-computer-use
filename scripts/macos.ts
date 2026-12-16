@@ -19,6 +19,7 @@ const files = [
   "LICENSE", "THIRD_PARTY_NOTICES.md", "bun.lock", "build.sh", "index.ts",
   "helper/main.swift", "helper/Glow.swift",
   "src/actions.ts", "src/activity.ts", "src/desktop.ts", "src/driver.ts", "src/errors.ts", "src/helper.ts",
+  "skills/computer-use/SKILL.md",
 ]
 const parent = join(tmpdir(), "opencode")
 mkdirSync(parent, { recursive: true })
@@ -29,7 +30,7 @@ const plugin = join(staging, name)
 
 function pack() {
   mkdirSync(dist, { recursive: true })
-  for (const dir of ["helper", "src"]) mkdirSync(join(plugin, dir), { recursive: true })
+  for (const dir of ["helper", "src", "skills/computer-use"]) mkdirSync(join(plugin, dir), { recursive: true })
   for (const file of files) copyFileSync(join(root, file), join(plugin, file))
   copyFileSync(join(root, "docs/macos.md"), join(plugin, "README.md"))
   writeFileSync(join(plugin, "package.json"), JSON.stringify(manifest, null, 2) + "\n")

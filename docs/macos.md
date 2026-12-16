@@ -43,6 +43,19 @@ bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'
 - `desktop_foreground` 是指定应用的额外前台输入授权，可能使用真实键鼠。`desktop_display` 单独授权整个主屏截图，可能包含其他应用。
 - 在“系统设置 → 隐私与安全性”中，为实际运行 OpenCode 服务的宿主开启辅助功能（控件树和输入）和屏幕录制（截图）。`status` 只说明 helper 的权限，最终以服务内调用为准。
 
+### 安装配套技能
+
+发布包和仓库包含 `skills/computer-use/SKILL.md`，用于约束“控件树优先、必要时截图、操作后回读”的工作流，推荐随插件安装。复制到 OpenCode 全局技能目录，或项目内的 `.opencode/skills/`：
+
+```sh
+plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.1.0-darwin-arm64"
+skills_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
+mkdir -p "$skills_dir"
+cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
+```
+
+从 Git 安装时将 `plugin_dir` 换为仓库根目录。若已有同名技能，先备份或合并，保留用户修改。重载后新会话可发现 `computer-use` 技能；也可检查 `opencode api get /api/skill` 的 `data` 中是否包含 `id: "computer-use"`。
+
 ## 3. 首次验证
 
 打开计算器，在 OpenCode 交互会话中提出：“请只列出计算器的窗口，读取一个窗口的控件并附上该窗口截图。”核对授权中的应用和返回的窗口。再试：“请在后台用计算器算 123 + 456，读回结果并附上窗口截图。”结果应为 `579`。非交互式 `opencode run` 默认会自动拒绝需要询问的请求。
