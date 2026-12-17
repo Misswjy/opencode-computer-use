@@ -42,7 +42,17 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 - **失败升级。** 同一阻塞连续失败两次就停止操作，直接告知用户卡在哪一步、需要用户做什么；不要继续反复观察、截图或换方式重试。
 - Code Mode 中工具返回可能是 JSON 字符串，按 `typeof value === "string" ? JSON.parse(value) : value` 处理；不要依赖 `setTimeout` 等待，也不要靠连续截图等待。
 
-## 4. 微信等自绘应用的专项流程
+## 4. 实时视频流（仅 macOS）
+
+需要持续观察画面时使用无音频 WebRTC 视频流，不代替窗口快照：
+
+- 窗口流：`stream_start({ target, fps?, maxWidth?, maxHeight?, bitrateKbps? })`，复用 `desktop` 应用授权；主屏流：`stream_start({ display:"primary" })`，复用 `desktop_display` 授权。返回 `streamId`、`signalingUrl`、`previewUrl`（含本机回环 token）和 `stats`。
+- 视频流仅含 H.264 视频轨（默认 15 fps、最大 1280×720），没有音频轨；本机预览页仅供查看，不创建 `snapshotId`。需要输入或定位时仍按第 1、2 节重新观察窗口并取得最新快照。
+- 同一会话再次 `stream_start` 会替换旧流；用 `stream_status({ streamId? })` 查看连接、控制通道与吞吐统计，用 `stream_stop({ streamId? })` 或 `stream_stop({})` 停止本会话全部流。流停止、失败、目标更换或会话结束时自动清理采集进程和本地端口。
+- 可传 `adaptiveBitrate:true` 开启自动码率；对端建立 WebRTC 后可通过 `control` DataChannel 发送 `request_keyframe`、`set_bitrate`、`ping`、`get_stats`，服务端推送 `ready` 与 `frame` 元数据事件。控制通道不替代桌面输入授权，也不执行键鼠动作。本机可用 `bun run stream:client <previewUrl>` 订阅并保存 Annex B 视频流，或用 `bun run stream:frames <previewUrl> --latest latest.jpg` 经 ffmpeg 输出限速 JPEG 最新帧供视觉模型查看。
+- 主屏流可能包含其他应用；目标窗口不可见、身份变化或应用为敏感应用时会停止流。不要循环轮询 `stream_status` 等待画面，也不要绕过停止或权限提示。
+
+## 5. 微信等自绘应用的专项流程
 
 macOS 微信使用 `com.tencent.xinWeChat`。优先用编辑控件；仅微信未暴露编辑控件时可用下列 `AXWindow` 逐字输入方式。其他应用缺少可用控件时，说明卡在哪一步，请用户协助定位或输入。
 

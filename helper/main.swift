@@ -200,6 +200,8 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
 switch args.first {
 case "glow":
     runGlow()
+case "stream-window", "stream-display":
+    runStream(args)
 case "type-unicode" where args.count == 3:
     guard let pid = pid_t(args[1]), pid > 0, let id = CGWindowID(args[2]), id != kCGNullWindowID else {
         respond(["posted": 0, "code": "invalid_arguments", "reason": "无效的微信窗口。"])
@@ -225,5 +227,5 @@ case "verify" where args.count == 2 || args.count == 3:
     let window = args.count == 3 ? args[2] : nil
     respond(["apps": pids.compactMap { verify($0, window: window) }])
 default:
-    respond(["code": "bad_args", "reason": "Expected status, installed, resolve, verify, activate, type-unicode or glow."])
+    respond(["code": "bad_args", "reason": "Expected status, installed, resolve, verify, activate, type-unicode, stream-window, stream-display or glow."])
 }

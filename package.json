@@ -1,8 +1,8 @@
 {
   "name": "opencode-computer-use",
   "private": true,
-  "version": "0.2.0",
-  "description": "Window-scoped computer use for OpenCode on macOS and Windows, powered by Cua Driver.",
+  "version": "0.3.0",
+  "description": "Window-scoped computer use for OpenCode on macOS and Windows, powered by Cua Driver, with optional no-audio WebRTC video streaming on macOS.",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -20,12 +20,15 @@
     "test:foreground:driver": "bun ./test/desktop/foreground.ts",
     "test:background": "bun ./test/desktop/background.ts",
     "test:typing": "bun ./test/desktop/typing.ts",
-    "test:electron": "bun ./test/desktop/electron.ts"
+    "test:electron": "bun ./test/desktop/electron.ts",
+    "stream:client": "bun ./scripts/stream-client.ts",
+    "stream:frames": "bun ./scripts/stream-frames.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.5.1",
     "@trycua/cua-driver": "0.76.2",
     "sharp": "0.34.5",
+    "werift": "0.29.4",
     "zod": "4.6.7"
   },
   "optionalDependencies": {

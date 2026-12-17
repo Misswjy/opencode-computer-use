@@ -1,4 +1,4 @@
-# AI 安装指南：opencode-computer-use v0.2.0
+# AI 安装指南：opencode-computer-use v0.3.0
 
 当用户要求安装时，按以下步骤在**运行 OpenCode V2 服务的 Mac** 上完成安装、合并配置并验证。默认安装到当前用户；如果用户指定仅当前项目，只修改该项目的配置。当前发布版本只支持 macOS Apple Silicon。
 
@@ -25,11 +25,11 @@ opencode --version
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.3.0-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.2.0/opencode-computer-use-0.2.0-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.3.0/opencode-computer-use-0.3.0-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
-  node -e 'const p = require("./package.json"); if (p.name !== "opencode-computer-use" || p.version !== "0.2.0") throw Error("Unexpected plugin package")'
+  node -e 'const p = require("./package.json"); if (p.name !== "opencode-computer-use" || p.version !== "0.3.0") throw Error("Unexpected plugin package")'
   ./build.sh
   ./bin/cua-helper status
   node -p 'require("node:url").pathToFileURL(process.cwd()).href'
@@ -44,7 +44,7 @@ opencode --version
 
 ```json
 {
-  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm/node_modules/opencode-computer-use"],
+  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.3.0-npm/node_modules/opencode-computer-use"],
   "permissions": [
     { "action": "desktop", "resource": "*", "effect": "ask" },
     { "action": "desktop_foreground", "resource": "*", "effect": "ask" },
@@ -54,14 +54,14 @@ opencode --version
 ```
 
 - 向已有数组合并，不要覆盖整个数组或重复添加。OpenCode 使用最后一条匹配规则：将默认询问放在通配 `allow` 之后、已有具体应用例外之前。保留已有拒绝规则和用户明确设置的例外。若规则冲突或无法保证原有拒绝继续生效，先向用户确认。不要新增 `allow`。
-- 告知用户：`desktop` 按应用授权，启动、观察和后台输入共用同一授权，过去保存的应用许可也适用于后台输入。`desktop_foreground` 额外控制前台键鼠，`desktop_display` 单独控制整张主屏截图。
+- 告知用户：`desktop` 按应用授权，启动、观察、后台输入和窗口视频流共用同一授权，过去保存的应用许可也适用于后台输入。`desktop_foreground` 额外控制前台键鼠，`desktop_display` 单独控制整张主屏截图和主屏视频流；视频流只含 H.264 视频轨，不申请麦克风权限。
 
 ## 4. 安装配套技能
 
 插件目录附带 `skills/computer-use/SKILL.md`，用于约束“控件树优先、必要时截图、操作后回读”的工作流。全局安装复制到 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/computer-use`；仅项目安装则复制到项目 `.opencode/skills/computer-use`。先检查目标是否已有同名技能：内容相同则跳过；不同则向用户说明差异，确认后再更新，不要覆盖用户自定义版本。
 
 ```sh
-plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm/node_modules/opencode-computer-use"
+plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.3.0-npm/node_modules/opencode-computer-use"
 skills_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
 mkdir -p "$skills_dir"
 cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
@@ -92,7 +92,7 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
    '
    ```
 
-3. 若当前会话支持 Code Mode，查询 `search({namespace:"desktop", limit:30})`，应有 `windows`、`window_state`、`launch`、`click`、`type`、`set_value`、`key`、`scroll`、`screenshot` 共 9 个工具。仅验证注册即可；不要为了安装测试读取用户窗口、截图或发送键鼠输入。若无法查看工具目录，明确说明哪一步未验证。
+3. 若当前会话支持 Code Mode，查询 `search({namespace:"desktop", limit:30})`，应有 `windows`、`window_state`、`launch`、`click`、`type`、`set_value`、`key`、`scroll`、`screenshot`、`stream_start`、`stream_status`、`stream_stop` 共 12 个工具。仅验证注册即可；不要为了安装测试读取用户窗口、截图或发送键鼠输入。若无法查看工具目录，明确说明哪一步未验证。
 4. 告知用户在“系统设置 → 隐私与安全性”中为实际运行 OpenCode 服务的宿主开启辅助功能（控件与输入）及屏幕录制（截图）。这些授权由用户手动完成。`cua-helper status` 仅反映 helper 的状态，不能代替服务内验证。
 5. 报告版本、安装位置、修改的配置路径、配套技能路径、备份位置、验证结果和待办事项。建议用户打开计算器后，在交互会话中测试：“请列出计算器的窗口，读取其中一个窗口的控件并附上该窗口截图。”非交互 `opencode run` 默认会拒绝需要询问的请求。
 

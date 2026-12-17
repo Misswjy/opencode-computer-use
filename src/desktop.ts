@@ -5,6 +5,7 @@ import type { Activity } from "./activity"
 import type { DesktopDriver } from "./driver"
 import { checkCancelled, DesktopError } from "./errors"
 import { helper, isSensitive, type App, type Identity } from "./helper"
+import { StreamManager } from "./stream"
 
 const pid = z.int().positive().max(0x7fffffff)
 const name = z.string().trim().min(1).regex(/^[^\0]+$/)
@@ -62,6 +63,20 @@ const macKeyInput = keyInput.extend({ elementToken: elementToken.optional() })
 const scrollInput = z.strictObject({
   ...interactive, ...location, direction: z.enum(["up", "down", "left", "right"]),
   amount: z.literal(1), by: z.enum(["line", "page"]),
+})
+const evenWidth = z.int().min(320).max(1280).refine(value => value % 2 === 0, "宽度须为 320–1280 的偶数。")
+const evenHeight = z.int().min(240).max(720).refine(value => value % 2 === 0, "高度须为 240–720 的偶数。")
+const streamStartInput = z.strictObject({
+  target: targetInput.optional(),
+  display: z.literal("primary").optional(),
+  fps: z.int().min(1).max(30).optional().describe("实时视频帧率，默认 15，范围 1–30。"),
+  maxWidth: evenWidth.optional().describe("输出最大宽度，默认 1280，须为偶数。"),
+  maxHeight: evenHeight.optional().describe("输出最大高度，默认 720，须为偶数。"),
+  bitrateKbps: z.int().min(200).max(12000).optional().describe("目标码率 kbps，默认 2500。"),
+  adaptiveBitrate: z.boolean().optional().describe("是否按 WebRTC 带宽估计自动调整码率，默认 false；客户端仍可通过 control DataChannel 手动设置码率。"),
+}).refine(input => (input.target !== undefined) !== (input.display !== undefined), "必须且只能指定 target 或 display:\"primary\"。")
+const streamIdInput = z.strictObject({
+  streamId: name.optional().describe("desktop_stream_start 返回的 streamId；省略时操作当前会话的全部视频流。"),
 })
 
 // Only these operations are public. The internal test entry also exercises refused Driver paths.
@@ -156,11 +171,12 @@ type Platform = Pick<typeof helper, "installed" | "resolve" | "verify"> & {
 
 export function createDesktop(
   permission: Permission, driver: DesktopDriver | DesktopError, platform: Platform = helper,
-  disabledElectronDragApps: readonly string[] = [], activity?: Activity,
+  disabledElectronDragApps: readonly string[] = [], activity?: Activity, streams?: StreamManager,
 ) {
   const withDesktopLock = createDesktopMutex()
   const stop = new AbortController()
   const mac = driver instanceof DesktopError ? process.platform === "darwin" : driver.macOS
+  const streamManager = mac ? streams ?? new StreamManager({ activity }) : undefined
 
   async function launch(client: DesktopDriver, id: string, app: Identity, running: App[], signal: AbortSignal) {
     const live = running.length ? running : await platform.resolve(app.appId, signal)
@@ -324,6 +340,80 @@ export function createDesktop(
     }
   }
 
+  async function executeStream(tool: "stream_start" | "stream_status" | "stream_stop", input: unknown, call: Call) {
+    const signal = AbortSignal.any([call.signal, stop.signal])
+    try {
+      checkCancelled(signal)
+      if (!streamManager) throw new DesktopError("unsupported_platform", "实时视频流仅支持 macOS。")
+      if (tool === "stream_start") {
+        const parsed = streamStartInput.safeParse(input)
+        if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
+        const request = parsed.data
+        if (driver instanceof DesktopError) throw driver
+        const auth = {
+          sessionID: call.sessionID, agent: call.agent,
+          source: { type: "tool" as const, messageID: call.messageID, id: call.id },
+        }
+        if (request.display === "primary") {
+          await permission.assert({
+            ...auth, action: "desktop_display", resources: ["primary"], save: ["primary"],
+            metadata: {
+              tool: "desktop_stream_start", mode: "foreground", display: "primary",
+              notice: "持续读取整个主屏并发送实时视频流（无音频），可能包含其他应用。",
+            },
+          })
+          checkCancelled(signal)
+          const result = await streamManager.start({
+            sessionID: call.sessionID, source: { kind: "display", display: "primary" },
+            fps: request.fps, maxWidth: request.maxWidth, maxHeight: request.maxHeight,
+            bitrateKbps: request.bitrateKbps, adaptiveBitrate: request.adaptiveBitrate,
+          })
+          return { content: JSON.stringify(result) }
+        }
+        const target = request.target!
+        const apps = await platform.resolve(String(target.pid), signal)
+        checkCancelled(signal)
+        if (!apps.length) throw new DesktopError("target_changed", "目标进程已退出或无法核实，请重新列出窗口。")
+        if (apps.some(isSensitive)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
+        const app = apps[0]
+        if (app.pid !== target.pid || app.appId !== target.appId)
+          throw new DesktopError("target_changed", "PID 的实际应用身份与目标不符，请重新列出窗口。")
+        const metadata = {
+          tool: "desktop_stream_start", mode: "background", app: app.name, appId: app.appId,
+          pid: target.pid, windowId: target.windowId,
+          notice: "持续读取该窗口并发送实时视频流（无音频）。",
+        }
+        const grant = { ...auth, resources: [app.appId], save: [app.appId] }
+        await permission.assert({ ...grant, action: "desktop", metadata })
+        checkCancelled(signal)
+        await platform.verify(apps, target.windowId, signal)
+        checkCancelled(signal)
+        const result = await streamManager.start({
+          sessionID: call.sessionID,
+          source: {
+            kind: "window",
+            target: { appId: app.appId, pid: app.pid, windowId: target.windowId },
+            appId: app.appId, appName: app.name,
+            verify: async verifySignal => { await platform.verify([app], target.windowId, verifySignal) },
+          },
+          fps: request.fps, maxWidth: request.maxWidth, maxHeight: request.maxHeight,
+          bitrateKbps: request.bitrateKbps, adaptiveBitrate: request.adaptiveBitrate,
+        })
+        return { content: JSON.stringify(result) }
+      }
+      const parsed = streamIdInput.safeParse(input)
+      if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
+      checkCancelled(signal)
+      if (tool === "stream_status") {
+        return { content: JSON.stringify(await streamManager.status(call.sessionID, parsed.data.streamId)) }
+      }
+      return { content: JSON.stringify(await streamManager.stop(call.sessionID, parsed.data.streamId)) }
+    } catch (error) {
+      if (error instanceof DesktopError) return { content: JSON.stringify({ code: error.code, reason: error.message }) }
+      throw error
+    }
+  }
+
   return {
     background: (input: unknown, call: Call) => execute("action", input, call),
 
@@ -357,6 +447,26 @@ export function createDesktop(
         input: z.toJSONSchema(screenshotInput, { target: "draft-7" }),
         execute: (input, call) => execute("screenshot", input, call),
       })
+      if (mac && streamManager) {
+        editor.add({
+          name: "stream_start", options,
+          description: "开始无音频的 H.264 实时视频流，经本机回环 WebRTC 发布到 signalingUrl/previewUrl；附带 control DataChannel 用于关键帧请求、动态码率和统计查询。指定 target 复用该应用的 desktop 授权；指定 display:\"primary\" 走 desktop_display 授权。立即返回，不创建快照；输入仍使用 window_state 的最新 snapshotId。同一会话新流会替换旧流，目标变化或会话结束时自动停止。",
+          input: z.toJSONSchema(streamStartInput, { target: "draft-7" }),
+          execute: (input, call) => executeStream("stream_start", input, call),
+        })
+        editor.add({
+          name: "stream_status", options,
+          description: "查看当前会话的视频流状态、连接状态、分辨率与发送统计。省略 streamId 返回本会话的全部记录；停止或失败后保留最后状态。",
+          input: z.toJSONSchema(streamIdInput, { target: "draft-7" }),
+          execute: (input, call) => executeStream("stream_status", input, call),
+        })
+        editor.add({
+          name: "stream_stop", options,
+          description: "停止指定视频流；省略 streamId 时停止当前会话全部活跃视频流，并释放采集进程、WebRTC 连接和本地信令端口。",
+          input: z.toJSONSchema(streamIdInput, { target: "draft-7" }),
+          execute: (input, call) => executeStream("stream_stop", input, call),
+        })
+      }
       for (const [tool, definition] of Object.entries(actionTools)) {
         const positioned = tool === "click" || tool === "scroll"
         const supportsForeground = tool !== "set_value" && tool !== "launch"
@@ -392,12 +502,14 @@ export function createDesktop(
     },
 
     async endSession(id: string) {
+      if (streamManager) await streamManager.endSession(id)
       if (driver instanceof DesktopError || stop.signal.aborted) return
       await withDesktopLock(undefined, () => driver.endSession(id))
     },
 
     async dispose() {
       stop.abort()
+      if (streamManager) await streamManager.dispose()
       if (!(driver instanceof DesktopError)) await withDesktopLock(undefined, () => driver.shutdown())
     },
   }

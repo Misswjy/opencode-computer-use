@@ -12,13 +12,20 @@ const name = `${pkg.name}-${pkg.version}-darwin-arm64`
 const archive = `${name}.tar.gz`
 // Preserve the dependency sections for bun.lock, but expose only commands shipped here.
 const manifest = {
-  ...pkg, os: ["darwin"], cpu: ["arm64"], scripts: { build: pkg.scripts.build },
+  ...pkg, os: ["darwin"], cpu: ["arm64"],
+  scripts: {
+    build: pkg.scripts.build,
+    "stream:client": pkg.scripts["stream:client"],
+    "stream:frames": pkg.scripts["stream:frames"],
+  },
   description: "Window-scoped computer use for OpenCode on macOS Apple Silicon, powered by Cua Driver.",
 }
 const files = [
   "LICENSE", "THIRD_PARTY_NOTICES.md", "bun.lock", "build.sh", "index.ts",
-  "helper/main.swift", "helper/Glow.swift",
+  "helper/main.swift", "helper/Glow.swift", "helper/Stream.swift",
   "src/actions.ts", "src/activity.ts", "src/desktop.ts", "src/driver.ts", "src/errors.ts", "src/helper.ts",
+  "src/stream.ts", "src/stream-page.ts", "src/stream-client.ts", "src/frame-bridge.ts",
+  "scripts/stream-client.ts", "scripts/stream-frames.ts",
   "skills/computer-use/SKILL.md",
 ]
 const parent = join(tmpdir(), "opencode")
@@ -30,7 +37,7 @@ const plugin = join(staging, name)
 
 function pack() {
   mkdirSync(dist, { recursive: true })
-  for (const dir of ["helper", "src", "skills/computer-use"]) mkdirSync(join(plugin, dir), { recursive: true })
+  for (const dir of ["helper", "src", "scripts", "skills/computer-use"]) mkdirSync(join(plugin, dir), { recursive: true })
   for (const file of files) copyFileSync(join(root, file), join(plugin, file))
   copyFileSync(join(root, "docs/macos.md"), join(plugin, "README.md"))
   writeFileSync(join(plugin, "package.json"), JSON.stringify(manifest, null, 2) + "\n")

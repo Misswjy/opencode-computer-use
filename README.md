@@ -2,7 +2,7 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。按应用授权，在后台启动应用、观察指定窗口并操作控件。
 
-**macOS Apple Silicon** 提供 9 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 暂未发布。
+**macOS Apple Silicon** 提供 12 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图，以及 3 个无音频 WebRTC 实时视频流工具。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 暂未发布。
 
 ## 让 AI 帮你安装
 
@@ -23,9 +23,9 @@
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.2.0-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.3.0-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.2.0/opencode-computer-use-0.2.0-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.3.0/opencode-computer-use-0.3.0-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
   ./build.sh
   ./bin/cua-helper status
@@ -37,7 +37,7 @@
 
 也可[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)，按[手动安装指南](./docs/macos.md)使用 Bun 锁定依赖。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
 
-设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，macOS 微信前台逐字输入由 Swift helper 执行。
+设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，macOS 微信前台逐字输入由 Swift helper 执行。无音频 WebRTC 实时视频流的演进方案见[实时视频流方案](./docs/realtime-video-webrtc.md)。
 
 ## 从仓库构建
 
@@ -84,7 +84,7 @@ bun install --frozen-lockfile
 }
 ```
 
-插件 ID 为 `computer-use`。若已放在自动发现的插件目录中，只需配置权限。**启动、观察和后台输入共用 `desktop` 应用授权。** 过去保存的应用规则也适用于后台操作。macOS 前台输入额外检查 `desktop_foreground`，主屏截图只检查 `desktop_display`。OpenCode 使用最后一条匹配的规则，以上三条应放在通配允许规则之后。应用权限的资源是已核实的 `appId`：
+插件 ID 为 `computer-use`。若已放在自动发现的插件目录中，只需配置权限。**启动、观察、后台输入和窗口视频流共用 `desktop` 应用授权。** 过去保存的应用规则也适用于后台操作。macOS 前台输入额外检查 `desktop_foreground`，主屏截图和主屏视频流只检查 `desktop_display`。OpenCode 使用最后一条匹配的规则，以上三条应放在通配允许规则之后。应用权限的资源是已核实的 `appId`：
 
 | 平台 | 资源 |
 |---|---|
@@ -109,8 +109,29 @@ bun install --frozen-lockfile
 | `desktop_key` | 指定 `combo` 和 `elementToken`，如 `left`、`return`；macOS 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）。macOS 还支持 `shift+left` 等组合键，Windows 仅支持单键且必须提供控件令牌。 |
 | `desktop_scroll` | 指定 `elementToken` 或窗口截图像素 `x,y`，`direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 仅支持可滚动控件令牌和 `page`。 |
 | `desktop_screenshot` | 仅 macOS。必须指定 `mode:"foreground", display:"primary"`，返回整个主屏的 `desktop-image`，可能包含其他应用。没有窗口快照，不能用于输入。 |
+| `desktop_stream_start` | 仅 macOS。二选一：`target` 或 `display:"primary"`；可选 `fps`（1–30，默认 15）、`maxWidth`/`maxHeight`（偶数，最大 1280×720）、`bitrateKbps`（默认 2500）、`adaptiveBitrate`（默认 false）。启动无音频的 H.264 实时视频流，返回 `streamId`、`signalingUrl`、`previewUrl` 和 `token`；立即返回，不创建快照。窗口流复用 `desktop` 授权，主屏流复用 `desktop_display` 授权。同一会话的新流会替换旧流，目标变化或会话结束时自动停止。 |
+| `desktop_stream_status` | 仅 macOS。可选 `streamId`。返回当前会话的视频流状态、连接状态、分辨率、当前码率、控制通道状态、实测吞吐（`throughput.sentFps`/`sentKbps`）与发送统计；流停止或失败后保留最后状态。 |
+| `desktop_stream_stop` | 仅 macOS。可选 `streamId`。停止指定流或当前会话全部活跃流，并释放采集进程、WebRTC 连接和本机信令端口。 |
 
 点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`。省略 `mode` 即后台操作。控件令牌和坐标不能混用。拖拽尚未开放。
+
+实时视频流只包含视频轨（H.264 Constrained Baseline），**不创建音频轨，也不请求麦克风权限**。信令服务和预览页只监听 `127.0.0.1` 并使用每次启动随机生成的 token；在浏览器打开 `previewUrl` 即可查看画面与连接指标。视频流不会生成 `snapshotId`，输入仍须通过 `window_state` 或 `screenshot` 获取最新快照。流与 `sessionID` 绑定；运行中会定期复核窗口身份，目标关闭、更换或应用变为敏感应用时停止。主屏流会持续读取整个主屏，可能包含其他应用。
+
+WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`、`frame`（帧序号、关键帧标记、时间戳、字节数）等 JSON 事件；客户端可发送 `request_keyframe`、`set_bitrate`（`bitrateKbps`，手动设置后关闭自动码率）、`ping`、`get_stats`。`adaptiveBitrate: true` 时按 WebRTC 带宽估计在 300 kbps 到初始码率之间自动调整。
+
+`src/stream-client.ts` 提供可复用的 WebRTC 订阅客户端（H.264 RTP 重组为 Annex B 访问单元、控制通道 API、帧事件与状态）；仓库附带本机 CLI：
+
+```sh
+# 保存原始 H.264 Annex B 流
+bun run stream:client "http://127.0.0.1:<port>/?token=<token>" \
+  --duration 5 --output capture.h264 --request-keyframe --ping --json
+
+# 只读看屏桥接：解码为限速 JPEG 最新帧（需要 PATH 中的 ffmpeg）
+bun run stream:frames "http://127.0.0.1:<port>/?token=<token>" \
+  --fps 2 --max-width 960 --duration 5 --latest latest.jpg --out-dir frames --json
+```
+
+`src/frame-bridge.ts` 的 `FrameBridge` 接收 `StreamClient` 帧，经 `ffmpeg` 单线程低延迟解码为 JPEG（首帧立即输出、后续按 `fps` 节流，可限制最大宽度），适合把最新截图交给视觉模型或调试画面；未安装 `ffmpeg` 时可通过 `FFMPEG_PATH` 或 `--ffmpeg` 指定。输出文件也可用 `ffprobe` 检查。`StreamClient` 与 `FrameBridge` 只消费视频流与控制事件，不执行键鼠输入。
 
 仓库附带配套技能 [`skills/computer-use/SKILL.md`](./skills/computer-use/SKILL.md)，约定“控件树优先、必要时截图、操作后回读”的工作流。将 `skills/computer-use` 复制到 OpenCode 全局或项目的 `skills/` 目录即可使用，步骤见[安装配套技能](./docs/macos.md#安装配套技能)。
 
@@ -158,7 +179,7 @@ bun run test:release:macos
 
 第一条命令在 `dist/` 生成版本化源码包和 SHA-256 校验文件。包内保留 `bun.lock`、插件源码、Swift helper 源码、构建脚本、许可声明和[安装指南](./docs/macos.md)。安装机本地编译签名。分发时将两个文件一起提供。
 
-第二条命令验收已有包：核对校验和与文件清单，在独立目录安装生产依赖、编译签名，启动隔离 OpenCode 服务验证后台读写、权限、九个工具、卸载及重载，再移除临时副本的原生包检查诊断。需要可交互的 macOS 桌面和下述真机测试权限。
+第二条命令验收已有包：核对校验和与文件清单，在独立目录安装生产依赖、编译签名，启动隔离 OpenCode 服务验证后台读写、权限、十二个工具、卸载及重载，再移除临时副本的原生包检查诊断。需要可交互的 macOS 桌面和下述真机测试权限。
 
 ## 开发与验证
 
@@ -183,9 +204,9 @@ bun run test:background
 - Windows 可另运行 `bun run test:electron "C:\path\to\electron.exe"`。传入独立的 Electron x64 运行时（已验证 45.7.0），脚本使用临时用户目录，创建两个重叠窗口，检查遮挡下的截图、焦点、输入事件和实际滚动位置。
 - macOS 可运行 `bun run test:electron "/path/to/Electron.app/Contents/MacOS/Electron"`，使用独立的 Electron 45.7.0 arm64 运行时。两个窗口分开放置，核对 AX、截图、网页事件、列表滚动和焦点。
 
-`bun test` 不会启动这些窗口。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
+`bun test` 会运行流协议解析、WebRTC loopback、权限和生命周期单元测试，不会启动真实窗口；真实屏幕采集需要本机屏幕录制权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
-`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入，配合 `src/activity.ts` 绘制蓝光。构建产物位于 `bin/`。
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制蓝光。构建产物位于 `bin/`。
 
 历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [蓝光设计](./docs/activity-glow.md)
 
