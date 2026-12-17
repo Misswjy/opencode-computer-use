@@ -15,7 +15,7 @@ function openGlow() {
     async send(command: Command) {
       child.stdin.write(`${command}\n`)
       if ((await replies.next()).value !== command)
-        throw new DesktopError("helper_failed", "蓝光提示未就绪，请重新构建 macOS helper。")
+        throw new DesktopError("helper_failed", "桌面提示未就绪，请重新构建 macOS helper。")
     },
     close() { child.stdin.end() },
   }

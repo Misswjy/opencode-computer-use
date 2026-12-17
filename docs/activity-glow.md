@@ -1,10 +1,15 @@
-# 桌面操作期间的蓝光提示
+# 桌面操作期间的红蓝光提示
 
-**状态：macOS 已接入 [P3](./rewrite-plan.md) 会话蓝光，Windows 延后。** [会话状态](../src/activity.ts)通过标准输入控制 [Swift 浮层](../helper/Glow.swift)。后台为柔和呼吸，前台输入和主屏观察为较亮的呼吸。浮层覆盖各显示器边缘，不接受鼠标事件，不成为键窗口。
+**状态：macOS 已接入 [P3](./rewrite-plan.md) 会话边缘提示，Windows 延后。** [会话状态](../src/activity.ts)通过标准输入控制 [Swift 浮层](../helper/Glow.swift)：
+
+- 后台操作：屏幕边缘冒柔和蓝光，屏幕中间上方显示“opencode正在后台使用你的电脑，不影响你的使用”。
+- 前台操作：屏幕边缘冒红光，屏幕中间上方显示“opencode正在使用你的电脑，请不要操作”。
+
+浮层覆盖各显示器边缘，不接受鼠标事件，不成为键窗口。
 
 ## 什么时候亮，什么时候灭
 
-蓝光表示 AI 正处于一段连续的桌面操作中。两次操作之间，即使模型思考超过 3 秒，蓝光也应持续呼吸。熄灭表示这一段操作结束；同一轮任务稍后仍可再次使用桌面。
+红蓝光表示 AI 正处于一段连续的桌面操作中，后台为蓝光、前台为红光。两次操作之间，即使模型思考超过 3 秒，提示也应持续呼吸。熄灭表示这一段操作结束；同一轮任务稍后仍可再次使用桌面。
 
 | 信号 | 处理 |
 |---|---|
@@ -43,10 +48,10 @@ session.text.ended          native.phase = commentary
 
 **待验证：提前关灯。** 在主请求（`kind === "primary"`）中检查 `response.output_item.added` 的消息项是否已带 `phase: "final_answer"`。HTTP 可通过 `http.response` 观察响应副本，WebSocket 可通过实验性的 `experimental.ws.receive` 观察入站帧。两种传输都需要验证最终回复首帧时序，避免消费或延迟原始响应流。
 
-没有明确的 `phase` 时，不根据 `session.text.started` 或文字内容猜测。若最后一次调用是桌面工具，监听同一会话的 `session.execution.succeeded`、`session.execution.failed`、`session.execution.interrupted` 和 `session.idle` 关闭提示。此时蓝光可能持续到最终回复结束。
+没有明确的 `phase` 时，不根据 `session.text.started` 或文字内容猜测。若最后一次调用是桌面工具，监听同一会话的 `session.execution.succeeded`、`session.execution.failed`、`session.execution.interrupted` 和 `session.idle` 关闭提示。此时提示可能持续到最终回复结束。
 
 ## 落地与验收
 
 - `index.ts` 在 `setup` 注册工具 Hook 和会话事件订阅，卸载时清理并关闭浮层进程的输入管道。活动期间每 4 秒续期；12 秒未收到续期则淡出，输入管道关闭则退出。
-- 2026-12-16，macOS 27.2.1 双屏实测：两块屏幕各一个浮层，13 秒后仍在，前台模式亮度更高，系统前台 PID 未变。隐藏及切换到 Shell 后可见浮层数均为 0。主屏覆盖灰色测试板后从已亮状态截图，左右边缘和中心共 7 处均为 RGB `(85,85,85)`。
+- 2026-12-16，macOS 27.2.1 双屏实测：两块屏幕各一个浮层，13 秒后仍在，前台模式亮度更高，系统前台 PID 未变。隐藏及切换到 Shell 后可见浮层数均为 0。主屏覆盖灰色测试板后从已亮状态截图，左右边缘和中心共 7 处均为 RGB `(85,85,85)`。2026-12-17 改为后台蓝光、前台红光，并在屏幕中间上方显示文字提示。
 - `test/activity.test.ts` 覆盖工具切换、Code Mode 包装层、执行中断时延迟收尾、跨会话优先级与主屏取图隐藏恢复。不同提供商的最终回复首帧仍待验证。

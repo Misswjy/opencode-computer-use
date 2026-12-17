@@ -1,7 +1,7 @@
 {
   "name": "opencode-computer-use",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Window-scoped computer use for OpenCode on macOS and Windows, powered by Cua Driver, with optional no-audio WebRTC video streaming on macOS.",
   "license": "MIT",
   "type": "module",

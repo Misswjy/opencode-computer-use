@@ -23,9 +23,9 @@
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.3.1-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.3.2-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.3.1/opencode-computer-use-0.3.1-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.3.2/opencode-computer-use-0.3.2-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
   ./build.sh
   ./bin/cua-helper status
@@ -148,7 +148,7 @@ desktop_window_state(target=<同一 target>, includeScreenshot=true)
 - 每次读取都会生成新的 `snapshotId`，即使只截图也会替换本会话内该窗口的上次快照。截图以文件内容返回，最长边 1280 像素，以约 80 KB 为压缩目标。`image.coordinateSpace` 为 `window-image`，原点是窗口图像左上角。
 - `window_not_ready` 表示应用暂无可用窗口；`target_changed` 时请重新列出窗口；`window_not_visible` 表示目标窗口已隐藏、最小化或不在当前屏幕，若窗口仍存在请用户先手动显示窗口；`window_geometry_unavailable` 表示无法核对窗口尺寸或所在屏幕 DPI，可能窗口被移出屏幕，应停止输入并请用户移回窗口。窗口截图不可用时不会自动还原窗口。`driver_unavailable` 会列出宿主架构和所需包版本，请在对应平台重新检查依赖。
 
-### macOS 前台操作和蓝光
+### macOS 前台操作和红蓝光提示
 
 后台操作失败时先回读。用户同意接管后，向 `click`、`type`、`key` 或 `scroll` 显式传入 `mode:"foreground"`；插件会在独立的 `desktop_foreground` 授权和排队后置前目标窗口，重新核对进程身份、窗口尺寸、系统前台 PID 与 AX 焦点窗口，再投递输入。置前或焦点复核失败时返回 `target_focus_unconfirmed` 并停止。前台输入可能移动鼠标或使用真实键盘，前台插入限一批普通文本（最多 16 个 UTF-16 单元，不含回车、换行、Tab）。
 
@@ -166,7 +166,7 @@ Swift helper 按字符发送 Unicode 键盘事件，间隔 150 毫秒，每个�
 
 Shift 单击仅支持 `mode:"foreground"`、`modifiers:["shift"]` 和当前窗口截图的 `x,y`，不能搭配控件令牌。拖拽和多批次前台文本在 Driver 0.76.2 取消后仍会继续投递，见[前台中断验收记录](./docs/rewrite-plan.md#macos-p3-验收2026-12-16)。
 
-屏幕边缘的柔和蓝光表示后台活动，较亮的蓝光表示前台操作或主屏观察。连续操作间保持提示，切换工具、等待授权或会话结束时淡出。主屏截图采集期间暂时隐藏蓝光。
+后台操作时屏幕边缘冒柔和蓝光，并在屏幕中间上方显示“opencode正在后台使用你的电脑，不影响你的使用”；前台操作或主屏观察时冒红光，并显示“opencode正在使用你的电脑，请不要操作”。连续操作间保持提示，切换工具、等待授权或会话结束时淡出。主屏截图采集期间暂时隐藏提示。
 
 ## macOS 打包与发布验收
 
@@ -206,9 +206,9 @@ bun run test:background
 
 `bun test` 会运行流协议解析、WebRTC loopback、权限和生命周期单元测试，不会启动真实窗口；真实屏幕采集需要本机屏幕录制权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
-`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制蓝光。构建产物位于 `bin/`。
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制红蓝光和文字提示。构建产物位于 `bin/`。
 
-历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [蓝光设计](./docs/activity-glow.md)
+历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [桌面提示设计](./docs/activity-glow.md)
 
 ## 许可
 
