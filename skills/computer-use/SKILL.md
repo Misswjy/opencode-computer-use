@@ -44,13 +44,14 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 
 ## 4. 实时视频流（仅 macOS）
 
-需要持续观察画面时使用无音频 WebRTC 视频流，不代替窗口快照：
+需要持续观察画面时使用无音频 WebRTC 视频流。**`stream_start` 只启动发布端，不会自己发送帧；必须同时启动并保持一个 WebRTC 接收端，否则状态会一直是 `phase:"waiting"`、`peer.connectionState:"none"`、`framesSent:0`。**
 
-- 窗口流：`stream_start({ target, fps?, maxWidth?, maxHeight?, bitrateKbps? })`，复用 `desktop` 应用授权；主屏流：`stream_start({ display:"primary" })`，复用 `desktop_display` 授权。返回 `streamId`、`signalingUrl`、`previewUrl`（含本机回环 token）和 `stats`。
-- 视频流仅含 H.264 视频轨（默认 15 fps、最大 1280×720），没有音频轨；本机预览页仅供查看，不创建 `snapshotId`。需要输入或定位时仍按第 1、2 节重新观察窗口并取得最新快照。
-- 同一会话再次 `stream_start` 会替换旧流；用 `stream_status({ streamId? })` 查看连接、控制通道与吞吐统计，用 `stream_stop({ streamId? })` 或 `stream_stop({})` 停止本会话全部流。流停止、失败、目标更换或会话结束时自动清理采集进程和本地端口。
-- 可传 `adaptiveBitrate:true` 开启自动码率；对端建立 WebRTC 后可通过 `control` DataChannel 发送 `request_keyframe`、`set_bitrate`、`ping`、`get_stats`，服务端推送 `ready` 与 `frame` 元数据事件。控制通道不替代桌面输入授权，也不执行键鼠动作。本机可用 `bun run stream:client <previewUrl>` 订阅并保存 Annex B 视频流，或用 `bun run stream:frames <previewUrl> --latest latest.jpg` 经 ffmpeg 输出限速 JPEG 最新帧供视觉模型查看。
-- 主屏流可能包含其他应用；目标窗口不可见、身份变化或应用为敏感应用时会停止流。不要循环轮询 `stream_status` 等待画面，也不要绕过停止或权限提示。
+- **启动推流**：窗口流用 `stream_start({ target, fps?, maxWidth?, maxHeight?, bitrateKbps? })`，复用 `desktop` 应用授权；主屏流用 `stream_start({ display:"primary" })`，复用 `desktop_display` 授权。解析返回的 `streamId`、`previewUrl`、`signalingUrl` 和 `token`。
+- **立即启动接收端并保持运行**：在后台运行 `bun run stream:frames <previewUrl> --fps 2 --duration 0 --latest <latest.jpg> --json`（需要原始 H.264 时用 `bun run stream:client <previewUrl> --duration 0 --output <out.h264> --json`；也可在浏览器打开 `previewUrl` 供人查看，但模型仍应使用 `stream:frames` 写出的最新帧）。`--duration 0` 表示持续接收，直至任务结束或用户要求停止，不要使用默认的 5 秒时长；用户要求持续监控时，启动后让推流和接收端保持运行，不要提前停止。
+- **确认真正传输**：调用 `stream_status({ streamId })`，应看到 `phase:"connected"`、`peer.connected:true`、`peer.connectionState:"connected"`、`peer.controlState:"open"`、`framesSent` 持续增长且 `bytesSent > 0`；接收端 `--json` 输出应有 `ready` 与递增的 `frame` 事件。仅有 `framesCaptured` 增长或 `phase:"waiting"` 不算成功。使用 `read` 读取 `latest.jpg` 确认能拿到最新画面。
+- **画面用途**：视频流仅含 H.264 视频轨（默认 15 fps、最大 1280×720），没有音频轨；只负责持续观察，不创建 `snapshotId`。点击、输入等操作仍按第 1、2 节通过 `window_state` 获取最新快照；判断画面用 `latest.jpg`，不要靠反复截图监控。
+- **生命周期与停止**：同一会话再次 `stream_start` 会替换旧流；流停止、失败、目标更换、应用变为敏感应用或会话结束时自动清理采集进程和本地端口。**当前插件监听 `session.idle`，助手一轮回复结束时会调用 `endSession` 停止视频流，因此视频流只在一轮对话内保持；需要跨多轮持续推流时必须先调整插件清理策略，不能只靠等待或反复检查 `stream_status`。** 任务结束或用户要求停止时，停止后台接收端并调用 `stream_stop({ streamId? })` 或 `stream_stop({})`。
+- 可传 `adaptiveBitrate:true` 开启自动码率；对端建立 WebRTC 后可通过 `control` DataChannel 发送 `request_keyframe`、`set_bitrate`、`ping`、`get_stats`，服务端推送 `ready` 与 `frame` 元数据事件。控制通道不替代桌面输入授权，也不执行键鼠动作。主屏流可能包含其他应用；目标窗口不可见、身份变化或应用为敏感应用时会停止流。不要循环轮询 `stream_status` 等待画面，也不要绕过停止或权限提示。
 
 ## 5. 微信等自绘应用的专项流程
 
