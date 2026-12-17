@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { ffmpegPath } from "./helper"
 import type { ReceivedFrame } from "./stream-client"
 
 export interface FrameSource {
@@ -118,7 +119,7 @@ export class FrameBridge {
     this.fps = fps
     this.maxWidth = options.maxWidth
     this.quality = Math.round(quality)
-    this.ffmpegPath = options.ffmpegPath ?? process.env.FFMPEG_PATH ?? "ffmpeg"
+    this.ffmpegPath = options.ffmpegPath ?? ffmpegPath()
     this.onFrame = options.onFrame
     this.onError = options.onError
     this.parser = createJpegParser(jpeg => this.handleJpeg(jpeg))
@@ -143,7 +144,7 @@ export class FrameBridge {
       "-f", "image2pipe", "-vcodec", "mjpeg",
       "pipe:1",
     ]
-    const child = spawn(this.ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams
+    const child = spawn(this.ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }) as ChildProcessWithoutNullStreams
     this.child = child
     child.stdout.on("data", chunk => this.parser(chunk))
     child.stderr.on("data", chunk => { this.stderr = (this.stderr + chunk.toString("utf8")).slice(-4000) })

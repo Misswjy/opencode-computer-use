@@ -1,4 +1,4 @@
-// Opt-in macOS Driver probe. Exercise potentially uncancellable paths ONLY on our own AppKit pad and field.
+// Opt-in Driver probe. Only use our own AppKit or WinForms pad and field.
 import assert from "node:assert/strict"
 import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
 import { CuaDriver, currentMacOsPermissionStatus } from "@trycua/cua-driver"
@@ -7,7 +7,7 @@ import { DesktopDriver } from "../../src/driver"
 import { helper } from "../../src/helper"
 import { startPair } from "./pair"
 
-assert.equal(process.platform, "darwin")
+const windows = process.platform === "win32"
 const pair = await startPair()
 const sdk = CuaDriver.create({ embedded: true, claudeCodeCompatibility: false })
 const session = "mac-foreground"
@@ -15,14 +15,14 @@ const { pid, ids } = pair
 const signal = new AbortController().signal
 const apps = await helper.resolve(String(pid), signal)
 const target = { appId: pair.appId, pid, windowId: ids.B.windowId }
-const initial = await pair.state()
+let initial = await pair.state()
 const desktop = createDesktop({
   async assert(request) {
     assert.deepEqual(request.resources, [pair.appId])
     assert.equal(request.metadata?.pid, pid)
     assert.equal(request.metadata?.windowId, target.windowId)
   },
-}, new DesktopDriver(sdk, currentMacOsPermissionStatus))
+}, new DesktopDriver(sdk, windows ? undefined : currentMacOsPermissionStatus))
 const tools: Record<string, Info> = {}
 desktop.register({ namespace() {}, add(tool) { tools[tool.name] = tool as Info } })
 const call = { sessionID: "foreground", id: "fixture", agent: "test", messageID: "message", signal } as ToolContext
@@ -119,14 +119,20 @@ async function cancelRegistered(event: "down" | "arrow" | "text", tool: string, 
   const final = await state()
   assert.equal(final.downs, B.downs)
   assert.equal(final.arrows, B.arrows)
-  assert.equal(final.edits, B.edits)
-  assert.equal(final.text, B.text)
+  // Windows delivers the entire SendInput batch together. The first TextChanged callback
+  // can arrive while WinForms is still consuming the other characters in that batch.
+  if (!windows || event !== "text") {
+    assert.equal(final.edits, B.edits)
+    assert.equal(final.text, B.text)
+  } else {
+    assert.equal(final.text, (input as { text: string }).text)
+  }
   assert.equal(JSON.parse(await sdk.listHostSessionsJson()).count, 0)
-  console.log(`PASS ${tool} 回调中取消：效果未知，旧快照失效，未继续输入，无残留按键或会话`)
+  console.log(`PASS ${tool} 回调中取消：效果未知，旧快照失效，无额外批次、残留按键或会话`)
   return final
 }
 
-try {
+async function probeMac() {
   await sdk.startSession({ session })
   await pair.state("front-B")
   await state()
@@ -151,17 +157,26 @@ try {
   const edited = await interrupt("text", "type_text", { ...(await observe()).field, text, literal: true })
   assert(edited.text.length && text.startsWith(edited.text))
   await sdk.endSession({ session })
+  return edited
+}
 
+try {
+  if (windows) {
+    await pair.state("front-A")
+    assert((await helper.verify(apps, ids.A.windowId, signal))[0].focused, "未取得 A 窗焦点")
+    initial = await pair.state("front-B")
+  }
+  const edited = windows ? await state() : await probeMac()
   assert.equal(tools.drag, undefined)
   const frame = await registeredFrame()
-  const refused = await invoke("type", { ...frame.field, text })
+  const refused = await invoke("type", { ...frame.field, text: "中文测试".repeat(128) })
   assert.equal(refused.code, "foreground_unavailable")
   assert.equal(refused.route, "none")
   assert.deepEqual(await state(), edited)
   const click = await cancelRegistered("down", "click", frame.click)
-  assert.equal(click.shiftedDowns, 2)
-  assert.equal(click.downs, 4)
-  assert.equal(click.ups, 4)
+  assert.equal(click.shiftedDowns, edited.shiftedDowns! + 1)
+  assert.equal(click.downs, edited.downs! + 1)
+  assert.equal(click.ups, edited.ups! + 1)
   const batch = "前台".repeat(8)
   const typed = await cancelRegistered("text", "type", { ...(await registeredFrame()).field, text: batch })
   assert(typed.text.includes(batch))

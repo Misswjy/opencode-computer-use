@@ -42,6 +42,14 @@ export function windowImageSize(width: number, height: number, scale = 1) {
   }
 }
 
+// Windows already reports physical pixels. Cua crops one pixel off each DWM edge,
+// rounds the enclosing box, then resizes to fit that box while preserving the aspect ratio.
+export function windowsImageSize(width: number, height: number) {
+  const w = Math.max(1, width - 2), h = Math.max(1, height - 2)
+  const box = windowImageSize(w, h)
+  return windowImageSize(w, h, Math.min(box.width / w, box.height / h))
+}
+
 type Session = { name: string; snapshots: Map<string, Snapshot> }
 
 function windowKey(pid: number, windowId: string) {
@@ -181,7 +189,7 @@ export class DesktopDriver {
   get macOS() { return !!this.macPermissions }
 
   async screenshot(id: string, signal: AbortSignal) {
-    if (!this.macPermissions?.().screenRecording)
+    if (this.macPermissions && !this.macPermissions().screenRecording)
       throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少屏幕录制权限。")
     const session = await this.session(id, signal)
     checkCancelled(signal)
@@ -322,9 +330,9 @@ export class DesktopDriver {
     const bounds = state.windowBounds ?? app.windowSize ?? undefined
     const windowGrid = capture?.image
       ? { width: capture.image.width, height: capture.image.height }
-      : this.macPermissions && bounds
+      : !bounds ? undefined : this.macOS
         ? windowImageSize(bounds.width, bounds.height, (app.dpi ?? 72) / 72)
-        : undefined
+        : windowsImageSize(bounds.width, bounds.height)
     session.snapshots.set(key, {
       id: snapshotId, driverId: state.snapshotId, target, started: app.started, dpi: app.dpi, focused: app.focused,
       // macOS only supplies windowBounds when a screenshot frame was captured.
@@ -349,13 +357,13 @@ export class DesktopDriver {
     throw new DesktopError("stale_snapshot", "窗口快照已失效，请重新观察该窗口。")
   }
 
-  async input(id: string, app: App, action: InputAction, signal: AbortSignal, activate?: () => Promise<App>) {
+  async input(id: string, app: App, action: InputAction, signal: AbortSignal,
+    focus?: (point?: { x: number; y: number }) => Promise<App>) {
     checkCancelled(signal)
     const { target, snapshotId, mode = "background" } = action
     let snapshot = this.snapshot(id, app, target.windowId, snapshotId)
     const session = this.sessions.get(id)!
-    let effectiveAction = action
-    let effectiveSnapshot = snapshot
+    let refreshWindowsFrame = false
     if ((action.tool === "click" || action.tool === "scroll") && action.coordinateSpace === "video-frame") {
       const frame = action.videoFrame
       const grid = snapshot.image ?? snapshot.windowGrid
@@ -366,20 +374,20 @@ export class DesktopDriver {
       const x = Math.min(grid.width - 1, Math.max(0, Math.round(action.x * grid.width / frame.width)))
       const y = Math.min(grid.height - 1, Math.max(0, Math.round(action.y * grid.height / frame.height)))
       const { coordinateSpace: _space, ...rest } = action
-      effectiveAction = { ...rest, x, y }
-      effectiveSnapshot = { ...snapshot, image: { ...grid, coordinateSpace: "window-image" } }
+      refreshWindowsFrame = !this.macOS && !snapshot.image
+      action = { ...rest, x, y }
+      snapshot = { ...snapshot, image: { ...grid, coordinateSpace: "window-image" } }
     }
-    action = effectiveAction
-    snapshot = effectiveSnapshot
     if (this.macPermissions && !this.macPermissions().accessibility)
       throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少辅助功能权限。")
     if (!this.macPermissions && (app.hostIntegrity == null || app.integrity == null))
       throw new DesktopError("system_permission_missing", "无法核对宿主与目标进程的完整性级别。")
     if (app.integrity != null && app.hostIntegrity != null && app.integrity > app.hostIntegrity)
-      throw new DesktopError("background_uipi_blocked", "目标进程完整性级别高于宿主，停止后台输入。")
+      throw new DesktopError(mode === "foreground" ? "foreground_unavailable" : "background_uipi_blocked",
+        "目标进程完整性级别高于宿主，Windows UIPI 阻止输入。")
     if (mode === "background" && this.macPermissions && app.electron && action.tool === "click" && !action.elementToken)
       throw new DesktopError("background_unavailable", "macOS Electron 后台像素点击可能改变窗口焦点，请使用控件令牌。")
-    if (!this.macPermissions && action.tool === "click") {
+    if (mode === "background" && !this.macOS && action.tool === "click") {
       if (!app.windowClass)
         throw new DesktopError("background_unavailable", "无法核对目标窗口类，请重新构建 Windows helper。")
       // Match 0.76.2's is_chromium_target_window. Both token and pixel clicks can focus the renderer.
@@ -390,6 +398,19 @@ export class DesktopDriver {
     // The WeChat Unicode helper uses focused window-scoped key events without Driver geometry scaling.
     if (call.name !== "unicode" && (!app.windowSize || !snapshot.size || app.dpi == null))
       throw new DesktopError("window_geometry_unavailable", "无法核对窗口尺寸或所在屏幕的 DPI，窗口可能被移出屏幕、隐藏或最小化。请停止输入并请用户把窗口移回屏幕后重新观察，不要重复读取同一窗口。")
+    // Windows 0.76.2 clears its native screenshot context on a tree-only read. Refresh just
+    // that context for a video pixel; the image is never published or sent to the model.
+    if (refreshWindowsFrame) {
+      const frame = await this.client.getWindowState({
+        pid: app.pid, windowId: BigInt(target.windowId), session: session.name,
+        includeAccessibilityTree: false, includeScreenshot: true, maxImageDimension: MAX_DIMENSION,
+      }, { signal }).catch(mapFailure)
+      checkCancelled(signal)
+      if (frame.pid !== app.pid || String(frame.windowId) !== target.windowId || resized(snapshot, frame.windowBounds) ||
+          !frame.images.length || frame.screenshotFrameValid === false ||
+          frame.screenshotWidth !== snapshot.image!.width || frame.screenshotHeight !== snapshot.image!.height)
+        throw new DesktopError("coordinate_mismatch", "视频与 Driver 的窗口图像网格不一致，请重新观察。")
+    }
     const live = await this.client.getSession({ session: session.name }, { signal }).catch(error => {
       if (error.inner?.errorCode === "session_not_started") this.sessions.delete(id)
       mapFailure(error)
@@ -400,18 +421,28 @@ export class DesktopDriver {
     let targetApp = app
     let activated = false
     if (mode === "foreground") {
-      if (!this.macOS) throw new DesktopError("invalid_arguments", "当前平台不支持前台操作。")
-      if (!targetApp.focused && activate) {
+      if (!this.macOS && (!snapshot.focused || !app.focused)) {
+        session.snapshots.delete(windowKey(app.pid, target.windowId))
+        throw new DesktopError("target_focus_unconfirmed", "请用户先把目标窗口置前，再重新观察并确认 focused 为 true。")
+      }
+      if (focus && (!this.macOS || !targetApp.focused)) {
+        let point
+        if (!this.macOS && "x" in action && action.x !== undefined) {
+          const ratio = (app.windowSize!.width - 2) / snapshot.image!.width
+          point = { x: Math.floor(action.x * ratio), y: Math.floor(action.y! * ratio) }
+        }
         try {
-          targetApp = await activate()
-          activated = true
+          targetApp = await focus(point)
+          checkCancelled(signal)
+          activated = this.macOS
         } catch (error) {
           session.snapshots.delete(windowKey(app.pid, target.windowId))
           throw error
         }
-        if (targetApp.pid !== app.pid || targetApp.appId !== app.appId || targetApp.started !== app.started) {
+        if (targetApp.pid !== app.pid || targetApp.appId !== app.appId || targetApp.started !== app.started ||
+            targetApp.dpi !== snapshot.dpi || resized(snapshot, targetApp.windowSize)) {
           session.snapshots.delete(windowKey(app.pid, target.windowId))
-          throw new DesktopError("target_changed", "置前后目标应用身份已变化，请重新列出窗口。")
+          throw new DesktopError("target_changed", "复核焦点时窗口身份或尺寸已变化，请重新列出窗口。")
         }
       }
       if (!targetApp.focused || (!snapshot.focused && !activated)) {

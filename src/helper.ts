@@ -10,6 +10,13 @@ export const binary = fileURLToPath(new URL(
   process.platform === "win32" ? "../bin/cua-helper.exe" : "../bin/cua-helper", import.meta.url,
 ))
 
+export function ffmpegPath() {
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH
+  if (process.platform === "win32")
+    return Bun.which(fileURLToPath(new URL("../bin/ffmpeg.exe", import.meta.url))) ?? "ffmpeg"
+  return "ffmpeg"
+}
+
 const identity = z.object({
   appId: z.string().min(1),
   name: z.string().min(1),
@@ -82,6 +89,8 @@ async function run(args: string[], signal: AbortSignal): Promise<unknown> {
   }
   const result = JSON.parse(stdout)
   if (result.code) throw new DesktopError(result.code, result.reason)
+  if (result.interactive === false)
+    throw new DesktopError("system_permission_missing", "请在本机交互桌面会话中运行 OpenCode 服务。")
   return result.apps
 }
 
@@ -99,6 +108,10 @@ export async function postUnicode(pid: number, windowId: string, text: string, s
 }
 
 export const helper = {
+  async checkDesktop(signal: AbortSignal) {
+    await run(["status"], signal)
+  },
+
   async installed(query: string, signal: AbortSignal) {
     return z.array(identity).parse(await run(["installed", query], signal))
   },
@@ -107,9 +120,10 @@ export const helper = {
     return z.array(running).parse(await run(["resolve", query], signal))
   },
 
-  async verify(apps: App[], windowId: string | undefined, signal: AbortSignal) {
+  async verify(apps: App[], windowId: string | undefined, signal: AbortSignal, point?: { x: number; y: number }) {
     const args = ["verify", apps.map(app => app.pid).join(",")]
     if (windowId) args.push(windowId)
+    if (point) args.push(String(point.x), String(point.y))
     const current = z.array(running).parse(await run(args, signal))
     const verified = current.filter(app => apps.some(
       before => before.pid === app.pid && before.appId === app.appId && before.started === app.started,

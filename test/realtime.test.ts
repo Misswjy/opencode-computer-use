@@ -8,7 +8,7 @@ import { DesktopDriver } from "../src/driver"
 import { DesktopError } from "../src/errors"
 import type { JpegFrame } from "../src/frame-bridge"
 import type { App } from "../src/helper"
-import { InvalidRealtimeAction, parseRealtimeAction } from "../src/realtime/actions"
+import { InvalidRealtimeAction, parseRealtimeAction, toInputAction, validateRealtimeAction } from "../src/realtime/actions"
 import { resolveRealtimeOptions } from "../src/realtime/config"
 import { AdaptiveFrameRate, compareFrameSignatures, fingerprintFrame } from "../src/realtime/dedupe"
 import { createRealtimeFrameSource } from "../src/realtime/frames"
@@ -217,7 +217,7 @@ function fixture(options: {
     async endSession({ session }) { return { session: session!, active: false } },
     async shutdown() {},
     uniffiDestroy() {},
-  }, () => ({ accessibility: true, screenRecording: true }), postUnicode as never)
+  }, activeApp.appId.startsWith("win32:") ? undefined : () => ({ accessibility: true, screenRecording: true }), postUnicode as never)
   const assert = mock(async () => {})
   const resolve = mock(async () => [activeApp])
   const verify = mock(async (apps: App[]) => apps)
@@ -312,6 +312,34 @@ test("AdaptiveFrameRate lowers on static frames and recovers on fast changing fr
   expect(rate.observe(true, 5000)).toBeCloseTo(1.7)
 })
 
+test("Windows Agent only accepts supported background UIA and video actions", () => {
+  const windows = { ...target, appId: "win32:aumid:Demo!Demo" }
+  const elementToken = "s00000001:0"
+  const parse = (input: object) => {
+    const action = parseRealtimeAction(input, { width: 640, height: 360 })
+    validateRealtimeAction(action, windows)
+    return action
+  }
+  for (const request of [
+    { action: "click", elementToken }, { action: "scroll", elementToken, direction: "up", by: "page" },
+    { action: "set_value", elementToken, value: "完整值" },
+  ]) {
+    const action = parse(request)
+    if (action.action === "done" || action.action === "wait") throw new Error("unexpected action")
+    expect(toInputAction(action, windows, "id")).toMatchObject({
+      target: windows, tool: request.action, mode: "background", snapshotId: "id", elementToken,
+    })
+    expect(() => validateRealtimeAction(action, target)).toThrow(InvalidRealtimeAction)
+  }
+  for (const request of [
+    { action: "type", elementToken, text: "x" }, { action: "key", combo: "left" },
+    { action: "key", elementToken, combo: "ctrl+a" }, { action: "click", x: 2, y: 2, elementToken },
+    { action: "scroll", x: 0, y: 2, direction: "up", by: "page" },
+    { action: "scroll", elementToken, direction: "down", by: "line" },
+    { action: "set_value", elementToken, value: "x", mode: "foreground" },
+  ]) expect(() => parse(request)).toThrow(InvalidRealtimeAction)
+})
+
 test("parseRealtimeAction validates the whitelist, bounds, unknown fields and wait limit", () => {
   expect(parseRealtimeAction('{"action":"click","x":10,"y":20,"thought":"ok"}', { width: 100, height: 100 }))
     .toEqual({ action: "click", x: 10, y: 20, thought: "ok" })
@@ -328,6 +356,25 @@ test("parseRealtimeAction validates the whitelist, bounds, unknown fields and wa
   expect(() => parseRealtimeAction({ action: "wait", ms: 2001 }, { width: 100, height: 100 })).toThrow()
   expect(() => parseRealtimeAction({ action: "type", text: "a\0b" }, { width: 100, height: 100 })).toThrow()
   expect(() => parseRealtimeAction("```json\n{}\n```", { width: 100, height: 100 })).toThrow(/JSON/)
+})
+
+test("Windows Agent refuses UIA input after its video stream is replaced or the window changes DPI", async () => {
+  const windows = { ...app, appId: "win32:exe:C:\\Demo\\Pair.exe", dpi: 96, integrity: 8192, hostIntegrity: 8192 }
+  for (const code of ["stream_unavailable", "target_changed"]) {
+    const f = fixture({
+      app: windows,
+      decisions: [() => {
+        if (code === "stream_unavailable") f.streams.active.streamId = "other"
+        else f.verify.mockResolvedValueOnce([{ ...windows, dpi: 144 }])
+        return { action: "set_value", elementToken: "s00000001:0", value: "测试" }
+      }],
+    })
+    const result = data(await f.call("realtime_run", { target: { ...target, appId: windows.appId }, goal: "替换测试值", model }))
+    expect(result).toMatchObject({ status: "failed", stopReason: code })
+    expect(f.callTool).not.toHaveBeenCalled()
+    expect(f.streams.stopped).toEqual(["stream-1"])
+    await f.desktop.dispose()
+  }
 })
 
 test("realtime_run clicks video-frame coordinates, types, and uses fresh screenshot-free observations", async () => {

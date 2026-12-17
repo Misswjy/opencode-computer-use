@@ -470,8 +470,9 @@ export class RealtimeRuntime {
               controller.signal,
             )
           } catch (error) {
-            if (controller.signal.aborted ||
-                (error instanceof DesktopError && error.code === "cancelled")) throw error
+            if (controller.signal.aborted || (error instanceof DesktopError &&
+                ["cancelled", "stream_unavailable", "target_changed", "window_not_visible", "sensitive_app"].includes(error.code)))
+              throw error
             const details = parseErrorCode(error)
             actResult = {
               result: ["driver_error", "helper_failed", "model_error"].includes(details.code) ? "error" : "refused",

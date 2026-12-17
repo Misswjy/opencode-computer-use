@@ -1,6 +1,6 @@
 # OpenCode Computer Use 重写方案：后台优先的 macOS 与 Windows 桌面操作
 
-**状态：macOS Apple Silicon 已通过 P4 本地源码包验收，提供 9 个工具；Windows 暂停在 P2，提供 8 个工具。** 两端后台操作共用 `desktop` 应用授权。macOS 支持显式前台模式、独立主屏截图和会话蓝光。平台限制见 [README](../README.md#使用)。Cua Driver 是唯一的桌面操作引擎。
+**状态：macOS Apple Silicon 和 Windows 11 x64 均已实现 15 个工具。** 两端都有后台应用授权、显式前台操作、主屏只读授权、红蓝光提示、无音频视频和实时 Agent。平台限制见 [README](../README.md#使用)。
 
 ## 1. 用户体验与核心决策
 
@@ -28,12 +28,24 @@
 
 **两端都要在真实 OpenCode 服务中验收。** 独立运行时能加载 SDK、系统前台 PID 不变、Driver 报告已投递，分别不足以证明插件能加载、用户打字不丢键、业务操作已完成。前台投递和执行中取消也需分别实测。
 
+### Windows P3、P4 和实时视频验收（2026-12-17）
+
+Windows 11 x64、单屏 96 DPI、OpenCode 2.6.0、Bun 1.3.11、Cua Driver 0.76.2。使用专用 WinForms 双窗口和本地模型响应桩。以下命令在构建 helper 后运行。
+
+- `bun run test:foreground`：同一进程 A 窗拥有焦点时拒绝 B 窗输入；B 窗置前后，按钮单击、中文插入、Shift+左方向键、Shift 单击和滚动均走 `global_input` 且应用回读一致。灰色测试板覆盖主屏时，截图为 `1280×720`，边缘无提示色，未生成窗口快照。
+- `bun run test:foreground:driver`：Shift 单击、16 个 UTF-16 单元的单批文本及组合键在应用回调中取消，返回 `cancelled` 和 `unverifiable`，旧快照失效，按键和鼠标已释放，Driver 会话数归零。已送入系统的一批文本仍可完整生效，不能重放。
+- `bun run test:video:windows --display`：灰色测试板下的 B 窗流为 `960×150`，主屏流为 `960×540`，解码后分别为蓝窗和灰屏；验证控制通道、关键帧、调码率、窗口缩放失效和显式停流。Chrome 本机预览另验证 `1280×200` 实际播放且音轨为零。
+- `bun run test:agent:windows`：隔离 OpenCode 服务验证窗口流与 Agent 拒绝、主屏独立拒绝、本地模型接收 JPEG、按帧坐标点击、UIA 替换和翻页、动作回读与停流。
+- `bun run pack:windows`、`bun run test:release:windows`：按[安装指南](./windows.md)核对 ZIP、SHA-256 与 31 个文件，在含中文和空格的临时目录安装生产依赖、本机编译，核对 15 个工具、三类权限、卸载重载和缺失原生包诊断。源码包不捆绑 FFmpeg。
+
+窗口缩放、上下文和坐标按物理像素处理。副屏及混合 DPI、真实用户并行打字和外部视觉模型未在本轮验证。
+
 ### macOS P4 安装与发布验收（2026-12-16）
 
 在 macOS 27.2.1 arm64、OpenCode 2.5.1、Bun 1.3.11 下，按[安装指南](./macos.md)验证本地目录插件。验收对象是 `opencode-computer-use-0.1.0-darwin-arm64.tar.gz`，依赖联网安装，Swift helper 在安装机编译并做 ad-hoc 签名。
 
 - **全新安装：** 分别使用独立空缓存。全新检出执行 `bun install --frozen-lockfile` 装入 230 个包；发布包在含中文和空格的目录执行 `bun install --production --frozen-lockfile` 装入 227 个包。Driver SDK 和 arm64 原生包均为 0.76.2，sharp 0.34.5、libvips 8.17.3 可加载。helper 通过 `codesign --verify --strict` 和标识符检查。移走临时副本的原生包后得到 `driver_unavailable` 和匹配的包名、架构及版本。
-- **发布内容：** [打包与验收脚本](../scripts/macos.ts)生成归档和 SHA-256 文件。核对 15 个文件，包括入口、源码、锁文件、构建脚本、安装指南、MIT 及原生运行时声明。未打入开发测试、历史截图、其他平台 helper、预编译二进制或 `node_modules`。核对工具描述和示例，未发现旧显示器输入、相对滚动参数或 Swift 输入命令。
+- **发布内容：** [打包与验收脚本](../scripts/release.ts)生成归档和 SHA-256 文件。当时核对 15 个文件，包括入口、源码、锁文件、构建脚本、安装指南、MIT 及原生运行时声明。未打入开发测试、历史截图、其他平台 helper、预编译二进制或 `node_modules`。
 - **真实服务：** [隔离服务](../test/desktop/accept.ts)加载解压目录。Code Mode 实测 9 个工具，无拖拽或旧别名；移除配置并重载后为 0 个，恢复后为 9 个且能读取原窗口。读取安装指南中的 `ask` 规则，核对观察和后台点击询问同一 Bundle ID、前台输入单独询问该 ID、主屏询问 `primary`。非交互 CLI 自动拒绝询问，另用显式允许规则完成六个后台工具回读、快照失效和双窗隔离。测试应用未成为系统前台。
 - **显示器：** 源码安装和首轮解包联测覆盖主屏 144 DPI、副屏 72 DPI；最终空缓存验收时为单屏，主屏 144 DPI。前台键鼠与主屏图像沿用下方 P3 专项验收，P4 默认仅检查其工具注册和授权。
 
@@ -124,7 +136,7 @@ OpenCode / Code Mode → desktop_* 工具
 | `helper/windows/`（新增） | 用 Win32 核对进程身份、窗口归属及当前前台 HWND，绘制不抢焦点的提示浮层 |
 | `package.json`、`bun.lock`、`build.sh`、`build.ps1`（新增）、`README.md` | 锁定 SDK 和原生包，分别说明两端构建、权限和使用步骤 |
 
-平台 helper 只负责身份、权限和提示。窗口枚举、控件树、截图和输入统一交给 Driver。macOS 构建 `bin/cua-helper`，Windows 独立构建 `bin/cua-helper.exe`，无需 Swift 或 `codesign`。两者均与上游 `cua-driver` 不同。
+平台 helper 负责身份、权限、焦点、提示和视频。窗口枚举、控件树、截图和常规输入统一交给 Driver。macOS 构建 `bin/cua-helper`，支持微信专项逐字输入；Windows 独立构建 `bin/cua-helper.exe`，无需 Swift 或 `codesign`。
 
 ### SDK 生命周期
 
@@ -138,7 +150,7 @@ OpenCode / Code Mode → desktop_* 工具
 
 ## 4. 工具设计
 
-两端在 `desktop` 命名空间规划 **10 个工具**。`desktop_drag` 因取消后仍继续投递而未注册；`desktop_screenshot` 和显式前台模式暂限 macOS。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
+两端在 `desktop` 命名空间注册 **15 个工具**：下列 9 个按需工具、3 个[视频流工具](./realtime-video-webrtc.md)和 3 个[实时 Agent 工具](./realtime-agent-runtime.md)。`desktop_drag` 因取消后仍继续投递而未注册。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
 
 ### 4.1 应用与窗口
 
@@ -152,21 +164,20 @@ OpenCode / Code Mode → desktop_* 工具
 应用名称不唯一时只提供必要的身份候选，不读取窗口内容。`desktop_launch` 不接收命令行、启动参数或任意文件路径，启动标识来自本机安装记录。启动后还没有可用窗口时返回应用身份和 `window_not_ready`，不再次启动。
 
 - **macOS：** 按已解析的 Bundle ID 后台启动。
-- **Windows 经典桌面应用：** 使用已核实的可执行文件和 `start_minimized:true`。系统不授予前台锁时返回 `background_unavailable`。最小化后可尝试读取 UIA，不为截图自动还原窗口。
+- **Windows 经典桌面应用：** 使用已核实的可执行文件和 `start_minimized:true`。系统不授予前台锁时返回 `background_unavailable`。最小化后须手动恢复窗口再观察。
 - **Windows 打包应用：** 由系统代理激活，[不能保证冷启动不抢焦点](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/launch_app.rs#L453-L480)。首版只复用已运行实例，未运行时返回 `background_unavailable`，请用户打开。
 
 ### 4.2 输入与操作
 
 | 工具 | 主要参数（另需窗口和快照） | 语义与路由 |
 |---|---|---|
-| `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；macOS 前台像素单击可加 `modifiers:["shift"]`，对应 Driver 的 `modifier` 数组 |
-| `desktop_type` | `text,elementToken` | 仅 macOS，向明确的编辑位置插入文字。无法确定位置时拒绝，不把插入变成覆盖或追加 |
+| `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；前台像素单击可加 `modifiers:["shift"]`，对应 Driver 的 `modifier` 数组 |
+| `desktop_type` | `text,elementToken` | 向编辑位置插入文字。Windows 仅前台 UIA Edit 控件，单批最多 16 个 UTF-16 单元 |
 | `desktop_set_value` | `elementToken,value` | 仅后台，显式替换控件值。区分值已写入与业务已提交 |
-| `desktop_key` | `combo,elementToken?` | macOS 支持单键及组合键；省略 `elementToken` 时向后台指定窗口发送窗口级按键或快捷键。Windows 必须提供控件令牌且仅支持单键 |
-| `desktop_scroll` | `direction,amount:1,by`，定位用 `elementToken` 或 `x,y` | macOS 按行或页滚动；Windows 仅支持对可滚动控件令牌翻一页 |
-| `desktop_drag` | `fromX,fromY,toX,toY`，可选 `durationMs,button,modifiers` | 两端点来自同一窗口截图。带修饰键的拖拽只开放已验证的前台组合；不支持跨窗口或跨应用拖放 |
+| `desktop_key` | `combo,elementToken?` | macOS 可省略令牌发送窗口级按键。Windows 必须提供控件令牌，后台仅单键，前台另支持 Ctrl+A/C/V/X/Y/Z 和 Shift+方向键/Home/End |
+| `desktop_scroll` | `direction,amount:1,by`，定位用 `elementToken` 或 `x,y` | macOS 按行或页滚动；Windows 后台仅控件令牌翻一页，前台仅像素定位 |
 
-所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。macOS 点击、插入、按键和滚动还接受显式 `mode:"foreground"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
+所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。两端点击、插入、按键和滚动还接受显式 `mode:"foreground"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
 
 `desktop_type` 和 Windows 的 `desktop_key` 必须提供控件令牌。macOS 的 `desktop_key` 省略控件令牌时仅向获准的指定窗口发送窗口级按键或快捷键，不聚焦页面内某个控件。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
 
@@ -205,7 +216,7 @@ desktop_window_state(target, includeScreenshot=true) → 核对显示值和截�
 
 Windows 从 `desktop_windows(app="计算器")` 选择已打开的计算器（名称以本机为准），后续步骤相同。布局改变、令牌失效或结果不明确时重新观察。成功的依据是显示值 `579`，不是点击调用返回成功。
 
-**Windows 前台滚动（P3 规划）。** 假设选定的 Electron 窗口拒绝后台滚动，且确认没有投递。用户同意前台操作并将该窗口置前后，重新从窗口截图定位，再单独发起前台调用：
+**Windows 前台滚动。** 假设选定的 Electron 窗口拒绝后台滚动，且确认没有投递。用户同意前台操作并将该窗口置前后，重新从窗口截图定位，再单独发起前台调用：
 
 ```text
 desktop_window_state(target, includeScreenshot=true) → 取得新 snapshotId 和窗口图中的 x,y
@@ -233,15 +244,15 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 
 | 操作 | 需要的权限 | 调用约束 |
 |---|---|---|
-| 启动、列出窗口、读窗口、后台输入 | `desktop`，资源为 `appId` | 只访问已授权应用 |
+| 启动、列出窗口、读窗口、后台输入、窗口视频和实时 Agent | `desktop`，资源为 `appId` | 只访问已授权应用 |
 | 指定窗口前台输入 | `desktop` 和 `desktop_foreground`，资源均为 `appId` | 必须显式 `mode:"foreground"`，提示可能激活窗口、占用真实键鼠或改变焦点 |
-| 主屏截图 | `desktop_display`，资源为 `primary` | 只接受 `mode:"foreground", display:"primary"`，不带窗口目标，不授予输入权 |
+| 主屏截图、主屏流 | `desktop_display`，资源为 `primary` | `display:"primary"`，截图另需 `mode:"foreground"`，不带窗口目标，不授予输入权 |
 
 三种权限必须能独立询问和拒绝；如果宿主无法区分，暂不开放对应的前台或整屏入口。保留 OpenCode 的拒绝语义。
 
-后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并授予 `desktop_foreground` 后，显式 `mode:"foreground"` 调用会在投递前置前指定窗口并重新核对焦点；失败则拒绝并消耗旧快照，不转为后台或粘贴重放。
+后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并授予 `desktop_foreground` 后，显式 `mode:"foreground"` 调用会在投递前重新核对焦点；失焦则拒绝并消耗旧快照，不转为后台或粘贴重放。
 
-执行前核对实际前台窗口：macOS 在观察和投递前都核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号（通过 `_AXUIElementGetWindow` 获取）。前台调用在独立授权后由 helper 激活目标应用并提升指定窗口，任一核对失败则拒绝并消耗旧快照。Windows 计划用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID。同一应用的另一个窗口也不算匹配。Driver 可能短暂激活目标并尝试恢复焦点，不承诺恢复成功；后台路径仍不会自动置前。
+执行前核对实际前台窗口：macOS 在观察和投递前核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号，在独立授权后由 helper 激活目标应用并提升指定窗口。Windows 要求用户先置前，使用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID；像素路径另用 `WindowFromPoint` 验证落点。同一应用的另一个窗口也不算匹配。后台路径不会自动置前。
 
 ### 5.3 排队与投递
 
@@ -330,4 +341,4 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 | 单一执行引擎 | 仅注册第 4 节中本平台通过验收的工具，无别名或版本开关。平台 helper 不含截图、读树或输入命令。移除 Driver 依赖后，任何桌面调用均无法执行 |
 | 参数约束 | 缺少目标或快照的输入、数字显示器序号和 `dx,dy` 滚动均在投递前拒绝，不推断当前焦点或自动换算 |
 
-**后续验收：** 在 Windows 上补齐已注册工具的真实服务读写、混合 DPI、副屏和并行打字验收。窗口跟随光晕、提前关灯和 Electron Canvas 定向滚轮留待基础版本验收后评估。
+**后续验收：** Windows 混合 DPI、副屏和真实用户并行打字仍需对应环境。窗口跟随光晕和 Electron Canvas 定向滚轮留待后续评估。

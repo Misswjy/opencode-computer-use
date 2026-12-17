@@ -103,14 +103,21 @@ export function resolveProviderConfig(providerID: string, options: RealtimeOptio
   }
 }
 
-const SYSTEM_PROMPT = `你是一个在 macOS 上操作单个桌面窗口的实时 Agent。每一步你会收到窗口最新视频帧和最近动作结果。
+function systemPrompt(windows: boolean) {
+  const actions = windows ? `{"action":"click","elementToken":"UIA 控件令牌"}
+{"action":"scroll","elementToken":"可滚动控件令牌","direction":"up|down|left|right","by":"page"}
+{"action":"set_value","elementToken":"可赋值控件令牌","value":"新的完整值"}
+{"action":"key","combo":"left","elementToken":"UIA 控件令牌"}
+Windows 仅支持后台操作。优先用控件令牌点击，Chromium 窗口不能后台点击。按键仅支持单键。只在用户明确要求替换整个控件值时使用 set_value；不支持插入文本，不要擅自替换。`
+    : `{"thought":"简短理由","action":"scroll","x":123,"y":456,"direction":"up|down|left|right","by":"line|page"}
+{"thought":"简短理由","action":"type","text":"要输入的文字","elementToken":"编辑控件令牌"}
+{"thought":"简短理由","action":"key","combo":"cmd+t","elementToken":"可选控件令牌"}
+微信自绘输入框可附加 "method":"unicode"（仍需最新 AXWindow 令牌，插件会前台逐字输入，不会自动按回车）`
+  return `你是一个在 ${windows ? "Windows" : "macOS"} 上操作单个桌面窗口的实时 Agent。每一步你会收到窗口最新视频帧和最近动作结果。
 你只能输出一个 JSON 对象，不要 Markdown、代码块或额外文字。
 允许的动作：
 {"thought":"简短理由","action":"click","x":123,"y":456}
-{"thought":"简短理由","action":"scroll","x":123,"y":456,"direction":"up|down|left|right","by":"line|page"}
-{"thought":"简短理由","action":"type","text":"要输入的文字","elementToken":"可选编辑控件令牌"}
-微信自绘输入框可附加 "method":"unicode"（仍需最新 AXWindow 令牌，插件会前台逐字输入，不会自动按回车）
-{"thought":"简短理由","action":"key","combo":"cmd+t","elementToken":"可选控件令牌"}
+${actions}
 {"thought":"简短理由","action":"wait","ms":500}
 {"action":"done","summary":"实际完成情况摘要"}
 规则：
@@ -121,10 +128,11 @@ const SYSTEM_PROMPT = `你是一个在 macOS 上操作单个桌面窗口的实�
 - 每次只做一个动作；界面可能需要时间变化，必要时使用 wait（毫秒，最多 2000）。
 - 不要自动重放效果未知的动作，先观察最新画面再决定。
 - 如果 frame.omitted 为 true，表示画面自上次送模后没有变化且本次未重复附图片；需要新画面时输出 wait，不要凭空猜测新坐标。
-- 微信窗口（window.target.appId 为 com.tencent.xinWeChat）自绘输入框无法后台输入时，type 动作带 "method":"unicode" 和最新控件树中的 AXWindow elementToken；单批普通文本最多 16 个 UTF-16 单元且不含回车/换行/Tab；需要发送时再单独输出 key 动作 combo:"return"。
-- 微信 unicode 输入的投递结果通常是 unverifiable 并可能带 posted 与 next，这表示文字已尝试逐字投递但不会自动发送，不要因此重复 type。只要 goal 明确要求发送且画面/草稿已有目标文字，下一步应输出 {"action":"key","combo":"return"} 发送，再用 wait 观察结果；不要连续多次输入同一段文字。
+${windows ? "" : `- 微信窗口（window.target.appId 为 com.tencent.xinWeChat）自绘输入框无法后台输入时，type 动作带 "method":"unicode" 和最新控件树中的 AXWindow elementToken；单批普通文本最多 16 个 UTF-16 单元且不含回车/换行/Tab；需要发送时再单独输出 key 动作 combo:"return"。
+- 微信 unicode 输入的投递结果通常是 unverifiable 并可能带 posted 与 next，这表示文字已尝试逐字投递但不会自动发送，不要因此重复 type。只要 goal 明确要求发送且画面/草稿已有目标文字，下一步应输出 {"action":"key","combo":"return"} 发送，再用 wait 观察结果；不要连续多次输入同一段文字。`}
 - 不要执行与目标无关的动作；除非 goal 明确要求，否则不要发送消息或提交不可逆操作。
 - 任务完成或无法继续时输出 done 并在 summary 说明实际结果。`
+}
 
 function userPrompt(input: ModelDecisionInput) {
   const payload = {
@@ -177,7 +185,7 @@ export class OpenAICompatibleModelAdapter implements ModelAdapter {
     const body = {
       model: this.model.modelID,
       messages: [
-        { role: "system", content: SYSTEM_PROMPT },
+        { role: "system", content: systemPrompt(input.target.appId.startsWith("win32:")) },
         { role: "user", content: userContent },
       ],
       ...(this.config.jsonMode && { response_format: { type: "json_object" } }),

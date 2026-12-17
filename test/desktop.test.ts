@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test"
 import type { Info, Result, ToolContext } from "@opencode/plugin/promise/tool"
 import type { GetWindowStateInput, SessionOutput, StartSessionOutput, WindowStateOutput } from "@trycua/cua-driver"
 import { createDesktop } from "../src/desktop"
-import { DesktopDriver } from "../src/driver"
+import { DesktopDriver, windowsImageSize } from "../src/driver"
 import { DesktopError } from "../src/errors"
 import type { App } from "../src/helper"
 
@@ -82,9 +82,12 @@ function data(result: Result) {
   return JSON.parse(typeof content === "string" ? content : (content[0] as { text: string }).text)
 }
 
-test("the desktop registry exposes two reads and six named background tools", async () => {
+test("the Windows registry exposes 15 tools with strict input schemas", async () => {
   const { call, tools, resolve } = fixture()
-  expect(Object.keys(tools).sort()).toEqual(["click", "key", "launch", "scroll", "set_value", "type", "window_state", "windows"])
+  expect(Object.keys(tools).sort()).toEqual([
+    "click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll",
+    "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows",
+  ])
   for (const tool of Object.values(tools)) {
     expect(tool.options).toMatchObject({ namespace: "desktop", codemode: true })
     expect(tool.input).toMatchObject({ type: "object", additionalProperties: false })
@@ -105,7 +108,7 @@ test("named tools reject operation overrides, ambiguous locations and unsupporte
   const click = { ...base, elementToken }
   for (const input of [
     base, { ...base, x: 1 }, { ...click, y: 0 }, { ...click, x: 0, y: 0 }, { ...click, count: 2 },
-    { ...click, tool: "key", combo: "return" }, { ...click, mode: "foreground" }, { ...click, button: "middle" },
+    { ...click, tool: "key", combo: "return" }, { ...click, mode: "auto" }, { ...click, button: "middle" },
     { ...click, delivery_mode: "foreground" }, { ...click, snapshotId: undefined },
   ]) expect(data(await call("click", input)).code).toBe("invalid_arguments")
   expect(data(await call("launch", { app: app.name, tool: "launch" })).code).toBe("invalid_arguments")
@@ -170,9 +173,9 @@ test("macOS foreground delivery checks both grants and keeps the verified window
   expect(JSON.parse(json)).toMatchObject({ target: { kind: "window", pid: target.pid }, delivery_mode: "foreground", element_token: elementToken })
 })
 
-test("only macOS foreground pixel clicks admit one verified Shift modifier", async () => {
+for (const mac of [true, false]) test(`${mac ? "macOS" : "Windows"} foreground pixel clicks admit one verified Shift modifier`, async () => {
   const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
-  const { call, verify, assert } = fixture({ callTool }, true)
+  const { call, verify, assert } = fixture({ callTool }, mac)
   verify.mockResolvedValue([{ ...app, focused: true }])
   const { snapshotId } = data(await call("window_state", { target, includeScreenshot: true }))
   const base = { target, snapshotId, mode: "foreground", modifiers: ["shift"] }
@@ -188,7 +191,75 @@ test("only macOS foreground pixel clicks admit one verified Shift modifier", asy
   const [name, json] = callTool.mock.calls[0]
   expect(name).toBe("click")
   expect(JSON.parse(json)).toMatchObject({ delivery_mode: "foreground", modifier: ["shift"], x: 52, y: 47 })
-  expect(data(await fixture().call("click", click)).code).toBe("invalid_arguments")
+  if (!mac) expect(verify).toHaveBeenLastCalledWith([app], target.windowId, expect.any(AbortSignal), { x: 25, y: 23 })
+})
+
+test("Windows requires focus at observation, after approval and at delivery, never auto-activates", async () => {
+  const callTool = mock(async () => reply({}))
+  const { call, verify, assert, activate } = fixture({ callTool }, false, [], undefined, true)
+  const focused = { ...app, focused: true }
+  const input = { target, mode: "foreground", elementToken, combo: "left" }
+  for (const stage of [0, 1, 2]) {
+    verify.mockResolvedValueOnce([stage === 0 ? app : focused])
+    const { snapshotId } = data(await call("window_state", { target }))
+    verify.mockResolvedValueOnce([stage === 1 ? app : focused])
+    if (stage === 2) verify.mockResolvedValueOnce([{ ...app, focused: false }])
+    const key = { ...input, snapshotId }
+    expect(data(await call("key", key))).toMatchObject({ code: "target_focus_unconfirmed", effect: "refused" })
+    expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({ action: "desktop_foreground", resources: [app.appId] }))
+    expect(data(await call("key", key)).code).toBe("stale_snapshot")
+  }
+  expect(activate).not.toHaveBeenCalled()
+  expect(callTool).not.toHaveBeenCalled()
+})
+
+test("Windows foreground input requires a safe control, a single text batch and allowed chords", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const { call, verify } = fixture({ callTool, async getWindowState(input) {
+    const frame = state(input)
+    frame.elements![0].role = "Edit"
+    return frame
+  } })
+  verify.mockResolvedValue([{ ...app, focused: true }])
+  const { snapshotId } = data(await call("window_state", { target }))
+  const base = { target, mode: "foreground", elementToken, snapshotId }
+  for (const text of ["文".repeat(17), "🙂".repeat(9), "a\r", "b\n", "a\tb"])
+    expect(data(await call("type", { ...base, text })).code).toBe("foreground_unavailable")
+  expect(data(await call("type", { ...base, elementToken: "s00000001:1", text: "x" })).code).toBe("foreground_unavailable")
+  expect(data(await call("key", { ...base, combo: "alt+tab" })).code).toBe("foreground_unavailable")
+  expect(data(await call("scroll", { ...base, by: "page", amount: 1, direction: "down" })).code).toBe("foreground_unavailable")
+  expect(callTool).not.toHaveBeenCalled()
+  const text = "中文".repeat(8)
+  expect(data(await call("type", { ...base, text })).mode).toBe("foreground")
+  expect(JSON.parse(callTool.mock.calls[0][1])).toMatchObject({
+    text, literal: true, delay_ms: 0, delivery_mode: "foreground", element_token: elementToken,
+  })
+  const fresh = data(await call("window_state", { target }))
+  expect(data(await call("key", { ...base, snapshotId: fresh.snapshotId, combo: "shift+left" })).mode).toBe("foreground")
+  expect(JSON.parse(callTool.mock.calls[1][1])).toMatchObject({ keys: ["shift", "left"], element_token: elementToken })
+})
+
+test("Windows video pixels initialize the native screenshot context without publishing an image", async () => {
+  expect(windowsImageSize(1402, 222)).toEqual({ width: 1279, height: 201 })
+  const streams = {
+    activeWindowStream: () => ({ phase: "connected", width: 398, height: 298, connected: true, framesSent: 2 }),
+  } as unknown as Parameters<typeof createDesktop>[5]
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const getWindowState = mock(async (input: GetWindowStateInput): Promise<WindowStateOutput> =>
+    ({ ...state(input), screenshotWidth: 398, screenshotHeight: 298 }))
+  const { call } = fixture({ callTool, getWindowState }, false, [], undefined, false, streams)
+  const tree = data(await call("window_state", { target }))
+  expect(tree.image).toBeUndefined()
+  const base = { target, snapshotId: tree.snapshotId, coordinateSpace: "video-frame", x: 103, y: 67 }
+  expect(data(await call("click", base)).effect).toBe("unverifiable")
+  expect(getWindowState.mock.calls[1][0]).toMatchObject({
+    includeScreenshot: true, includeAccessibilityTree: false, session: getWindowState.mock.calls[0][0].session,
+  })
+  expect(JSON.parse(callTool.mock.calls[0][1])).toMatchObject({ x: 103, y: 67, delivery_mode: "background" })
+  const next = data(await call("window_state", { target }))
+  getWindowState.mockImplementationOnce(async input => ({ ...state(input), screenshotFrameValid: false }))
+  expect(data(await call("click", { ...base, snapshotId: next.snapshotId })).code).toBe("coordinate_mismatch")
+  expect(callTool).toHaveBeenCalledTimes(1)
 })
 
 test("foreground requires a fresh focused observation and stops if the window loses focus during approval", async () => {

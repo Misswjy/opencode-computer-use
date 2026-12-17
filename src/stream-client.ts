@@ -432,6 +432,9 @@ export async function connectStream(options: StreamClientOptions): Promise<Strea
   const codec = useH264()
   const pc = new RTCPeerConnection({
     iceServers: options.iceServers ?? [],
+    ...(new URL(signalingUrl).hostname === "127.0.0.1" && {
+      iceInterfaceAddresses: { udp4: "127.0.0.1" }, iceUseTcp: false, bundlePolicy: "max-bundle" as const,
+    }),
     iceUseDefaultStunServer: false,
     iceGatheringCompletion: "standard",
     codecs: { video: [codec], audio: [] },

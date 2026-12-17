@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
 import type { Activity } from "./activity"
-import { windowImageSize, type DesktopDriver } from "./driver"
+import { windowImageSize, windowsImageSize, type DesktopDriver } from "./driver"
 import { checkCancelled, DesktopError } from "./errors"
 import { helper, isSensitive, type App, type Identity } from "./helper"
 import { toInputAction } from "./realtime/actions"
@@ -16,7 +16,7 @@ import type {
   RealtimeStartCall,
   RealtimeWindowSession,
 } from "./realtime/types"
-import { StreamManager } from "./stream"
+import { StreamManager, type StreamSource } from "./stream"
 
 const pid = z.int().positive().max(0x7fffffff)
 const name = z.string().trim().min(1).regex(/^[^\0]+$/)
@@ -61,9 +61,7 @@ const launchName = name.refine(value =>
 const launchInput = z.strictObject({ app: launchName })
 const clickInput = z.strictObject({
   ...interactive, ...location, coordinateSpace, button: z.literal("left").optional(), count: z.literal(1).optional(),
-})
-const macClickInput = clickInput.extend({
-  modifiers: z.array(z.literal("shift")).length(1).optional().describe("仅前台窗口截图坐标可用 [\"shift\"]。"),
+  modifiers: z.array(z.literal("shift")).length(1).optional().describe("仅前台像素单击可用 [\"shift\"]。"),
 })
 const typeInput = z.strictObject({ ...interactive, elementToken, text: text.min(1) })
 const macTypeInput = typeInput.extend({
@@ -147,11 +145,11 @@ const actionTools = {
   },
   click: {
     input: clickInput,
-    description: "左键单击。优先用 elementToken；或使用像素 x、y，不能混用。像素坐标默认来自最新窗口截图（coordinateSpace:\"window-image\"）；有该窗口已连接的视频流时，可用 coordinateSpace:\"video-frame\" 直接传最新视频帧（latest.jpg 原生尺寸）内的 x、y，并配最新无截图快照的 snapshotId。macOS 仅前台像素单击可加 modifiers:[\"shift\"]。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
+    description: "左键单击。优先用 elementToken；或使用像素 x、y，不能混用。像素默认来自最新窗口截图；有该窗口已连接的视频流时，可用 coordinateSpace:\"video-frame\" 传最新视频帧内的 x、y，并配最新快照的 snapshotId。仅前台像素单击可加 modifiers:[\"shift\"]。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
   },
   type: {
     input: typeInput,
-    description: "向指定编辑控件的插入点输入原文，不替换整个字段。仅 macOS 支持；网页控件可能拒绝。微信前台自绘输入框已有光标时可使用 AXWindow 令牌和 method:\"unicode\" 逐字输入，投递后核对草稿。前台只接受单批普通文本（最多 16 个 UTF-16 单元，不含回车、换行或制表符）。不要将插入请求改成赋值。",
+    description: "向指定编辑控件的插入点输入原文，不替换整个字段。Windows 仅支持前台 UIA Edit 控件；macOS 微信前台自绘输入框已有光标时可使用 AXWindow 令牌和 method:\"unicode\" 逐字输入。前台只接受单批普通文本（最多 16 个 UTF-16 单元，不含回车、换行或制表符）。不要将插入请求改成赋值。",
   },
   set_value: {
     input: valueInput,
@@ -159,17 +157,17 @@ const actionTools = {
   },
   key: {
     input: keyInput,
-    description: "向指定控件发送一次按键，如 left、return。macOS 可用 shift+left 等组合键，修饰键为 cmd、ctrl、shift、option；省略 elementToken 时向指定窗口发送窗口级按键或快捷键。Windows 仅支持单键且必须提供控件令牌。",
+    description: "向指定控件发送一次按键，如 left、return。macOS 支持组合键，省略 elementToken 时发送窗口级按键。Windows 必须提供控件令牌，后台仅单键，前台另支持 Ctrl+A/C/V/X/Y/Z 和 Shift+方向键/Home/End。",
   },
   scroll: {
     input: scrollInput,
-    description: "滚动一个单位，使用 elementToken 或像素 x、y。像素坐标默认为最新窗口截图内的坐标；有该窗口已连接的视频流时可用 coordinateSpace:\"video-frame\" 传最新视频帧内的 x、y，并配最新无截图快照的 snapshotId。Windows 只支持可滚动控件令牌和 by=page。回读窗口确认实际位置。",
+    description: "滚动一个单位，使用 elementToken 或像素 x、y。像素来自窗口截图或已连接的最新视频帧（coordinateSpace:\"video-frame\"）。Windows 后台仅支持可滚动控件令牌和 by=page，前台须用像素坐标。回读窗口确认实际位置。",
   },
 }
 
 const actionInput = z.discriminatedUnion("tool", [
   launchInput.extend({ tool: z.literal("launch") }),
-  macClickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
+  clickInput.extend({ tool: z.literal("click"), button, count: z.int().min(1).max(3).optional() }),
   macTypeInput.extend({ tool: z.literal("type"), ...location }),
   valueInput.extend({ tool: z.literal("set_value") }),
   keyInput.extend({ tool: z.literal("key"), elementToken: elementToken.optional() }),
@@ -187,7 +185,7 @@ const actionInput = z.discriminatedUnion("tool", [
   !("coordinateSpace" in input) || input.coordinateSpace === undefined || input.x !== undefined,
   "coordinateSpace 仅用于带 x、y 的像素定位。").refine(input =>
   input.tool !== "click" || !input.modifiers || (input.mode === "foreground" && input.x !== undefined),
-  "Shift 单击需要显式前台模式和窗口截图坐标。")
+  "Shift 单击需要显式前台模式和像素坐标。")
 
 export type InputAction = Exclude<z.infer<typeof actionInput>, { tool: "launch" }> & {
   /** 由 desktop 在执行前按活跃视频流填入，调用方不能直接提供。 */
@@ -231,6 +229,7 @@ function createDesktopMutex() {
 type Permission = Pick<Plugin.Context["permission"], "assert">
 type Call = Pick<ToolContext, "signal" | "sessionID" | "id" | "messageID" | "agent">
 type Platform = Pick<typeof helper, "installed" | "resolve" | "verify"> & {
+  checkDesktop?: typeof helper.checkDesktop
   activate?: (app: App, windowId: string, signal: AbortSignal) => Promise<unknown>
 }
 
@@ -242,10 +241,32 @@ export function createDesktop(
   const withDesktopLock = createDesktopMutex()
   const stop = new AbortController()
   const mac = driver instanceof DesktopError ? process.platform === "darwin" : driver.macOS
-  const streamManager = mac ? streams ?? new StreamManager({ activity }) : undefined
-  const realtimeRuntime = mac && streamManager
-    ? new RealtimeRuntime({ bridge: startRealtimeSession, options: realtimeOptions })
-    : undefined
+  const streamManager = streams ?? new StreamManager({ activity })
+  const realtimeRuntime = new RealtimeRuntime({ bridge: startRealtimeSession, options: realtimeOptions })
+
+  async function verifyCaptureWindow(target: Target, app: App, signal: AbortSignal) {
+    const [current] = await platform.verify([app], target.windowId, signal)
+    checkCancelled(signal)
+    if (!current || current.pid !== target.pid || current.started !== app.started || current.appId !== target.appId)
+      throw new DesktopError("target_changed", "视频流目标已更换。")
+    if (isSensitive(current)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
+    if (!mac && (current.dpi !== app.dpi || current.windowSize?.width !== app.windowSize?.width ||
+        current.windowSize?.height !== app.windowSize?.height))
+      throw new DesktopError("target_changed", "窗口尺寸或 DPI 已改变，请重新观察并启动视频流。")
+    return current
+  }
+
+  function windowSource(target: Target, app: App): Extract<StreamSource, { kind: "window" }> {
+    const size = app.windowSize
+    if (!mac && !size) throw new DesktopError("window_geometry_unavailable", "无法核实 Windows 采集窗口尺寸。")
+    const windowImage = !size ? undefined : mac
+      ? windowImageSize(size.width, size.height, (app.dpi ?? 72) / 72)
+      : windowsImageSize(size.width, size.height)
+    return {
+      kind: "window", target, appId: app.appId, appName: app.name, windowImage,
+      async verify(signal) { await verifyCaptureWindow(target, app, signal) },
+    }
+  }
 
   async function launch(client: DesktopDriver, id: string, app: Identity, running: App[], signal: AbortSignal) {
     const live = running.length ? running : await platform.resolve(app.appId, signal)
@@ -301,6 +322,7 @@ export function createDesktop(
           metadata: { tool: "desktop_screenshot", mode: "foreground", display: "primary", notice: "读取整个主屏，包括其他应用的可见内容。" },
         })
         return await queued(driver, async () => {
+          if (!mac) await platform.checkDesktop?.(signal)
           await activity?.begin(call.sessionID, "foreground")
           await activity?.hideForCapture()
           return driver.screenshot(call.sessionID, signal)
@@ -312,8 +334,6 @@ export function createDesktop(
       const op = "tool" in request ? request.tool : tool
       if ("snapshotId" in request) action = request
       const mode = action?.mode ?? "background"
-      if (mode === "foreground" && !mac)
-        throw new DesktopError("invalid_arguments", "当前平台仅支持后台操作。")
       if (action?.tool === "type" && action.method === "unicode" &&
           (mode !== "foreground" || action.target.appId !== "com.tencent.xinWeChat" || !action.elementToken))
         throw new DesktopError("invalid_arguments", "逐字输入仅支持微信前台窗口，请指定 AXWindow 令牌。")
@@ -372,17 +392,17 @@ export function createDesktop(
         let verified = await platform.verify(apps, target?.windowId, signal)
         checkCancelled(signal)
         if (mode === "background" && target) await activity?.begin(call.sessionID, mode)
-        const activate = action && mode === "foreground" && target && platform.activate
-          ? async () => {
-              await platform.activate!(verified[0], target.windowId, signal)
-              verified = await platform.verify(apps, target?.windowId, signal)
+        const focus = action && mode === "foreground" && target && (!mac || platform.activate)
+          ? async (point?: { x: number; y: number }) => {
+              if (mac) await platform.activate!(verified[0], target.windowId, signal)
+              verified = await platform.verify(apps, target.windowId, signal, point)
               checkCancelled(signal)
               return verified[0]
             }
           : undefined
         if (action) {
           if ("coordinateSpace" in action && action.coordinateSpace === "video-frame") {
-            const stream = target && streamManager?.activeWindowStream(call.sessionID, {
+            const stream = target && streamManager.activeWindowStream(call.sessionID, {
               pid: target.pid, windowId: target.windowId,
             })
             if (!stream || stream.phase !== "connected" || !stream.connected || stream.framesSent <= 0 ||
@@ -391,11 +411,11 @@ export function createDesktop(
                 "该窗口没有已连接并已发送画面的视频流，无法使用 video-frame 坐标；请先启动并连接该窗口的视频流，或改用窗口截图坐标。")
             action = { ...action, videoFrame: { width: stream.width, height: stream.height } }
           }
-          return client.input(call.sessionID, verified[0], action, signal, activate)
+          return client.input(call.sessionID, verified[0], action, signal, focus)
         }
         if ("target" in request) {
           const result = await client.windowState(call.sessionID, verified[0], request, signal)
-          const stream = target && streamManager?.activeWindowStream(call.sessionID, {
+          const stream = target && streamManager.activeWindowStream(call.sessionID, {
             pid: target.pid, windowId: target.windowId,
           })
           if (!stream || stream.phase !== "connected" || !stream.width || !stream.height) return result
@@ -449,7 +469,6 @@ export function createDesktop(
     const signal = AbortSignal.any([call.signal, stop.signal])
     try {
       checkCancelled(signal)
-      if (!streamManager) throw new DesktopError("unsupported_platform", "实时视频流仅支持 macOS。")
       if (tool === "stream_start") {
         const parsed = streamStartInput.safeParse(input)
         if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
@@ -468,6 +487,7 @@ export function createDesktop(
             },
           })
           checkCancelled(signal)
+          if (!mac) await platform.checkDesktop?.(signal)
           const result = await streamManager.start({
             sessionID: call.sessionID, source: { kind: "display", display: "primary" },
             fps: request.fps, maxWidth: request.maxWidth, maxHeight: request.maxHeight,
@@ -493,20 +513,9 @@ export function createDesktop(
         checkCancelled(signal)
         const verifiedApps = await platform.verify(apps, target.windowId, signal)
         checkCancelled(signal)
-        const verifiedApp = verifiedApps[0] ?? app
-        const windowSize = verifiedApp.windowSize ?? app.windowSize
-        const windowImage = windowSize
-          ? windowImageSize(windowSize.width, windowSize.height, (verifiedApp.dpi ?? app.dpi ?? 72) / 72)
-          : undefined
         const result = await streamManager.start({
           sessionID: call.sessionID,
-          source: {
-            kind: "window",
-            target: { appId: app.appId, pid: app.pid, windowId: target.windowId },
-            appId: app.appId, appName: app.name,
-            ...(windowImage && { windowImage }),
-            verify: async verifySignal => { await platform.verify([app], target.windowId, verifySignal) },
-          },
+          source: windowSource(target, verifiedApps[0]),
           fps: request.fps, maxWidth: request.maxWidth, maxHeight: request.maxHeight,
           bitrateKbps: request.bitrateKbps, adaptiveBitrate: request.adaptiveBitrate,
         })
@@ -531,7 +540,6 @@ export function createDesktop(
     const opSignal = AbortSignal.any([signal, stop.signal])
     checkCancelled(opSignal)
     if (driver instanceof DesktopError) throw driver
-    if (!mac || !streamManager) throw new DesktopError("unsupported_platform", "实时 Agent Runtime 仅支持 macOS。")
     const permissionCall = call as unknown as Call
     const apps = await platform.resolve(String(target.pid), opSignal)
     checkCancelled(opSignal)
@@ -552,7 +560,7 @@ export function createDesktop(
       metadata: {
         tool: "desktop_realtime_run", mode: "background", app: app.name, appId: app.appId,
         pid: target.pid, windowId: target.windowId, runId,
-        notice: "持续观察该窗口画面并自动执行键鼠操作直到任务结束或停止。",
+        notice: "持续观察该窗口，向所选模型发送窗口画面和控件摘要，自动执行获准动作直到任务结束或停止。",
       },
     })
     checkCancelled(opSignal)
@@ -569,49 +577,9 @@ export function createDesktop(
       checkCancelled(opSignal)
     }
 
-    const verifiedApps = await platform.verify(apps, target.windowId, opSignal)
+    const [captured] = await platform.verify(apps, target.windowId, opSignal)
     checkCancelled(opSignal)
-    const verifiedApp = verifiedApps[0] ?? app
-    const windowSize = verifiedApp.windowSize ?? app.windowSize
-    const windowImage = windowSize
-      ? windowImageSize(windowSize.width, windowSize.height, (verifiedApp.dpi ?? app.dpi ?? 72) / 72)
-      : undefined
-    await activity?.begin(call.sessionID, "background")
-    let stream
-    try {
-      stream = await streamManager.start({
-        sessionID: call.sessionID,
-        source: {
-          kind: "window",
-          target: { appId: app.appId, pid: app.pid, windowId: target.windowId },
-          appId: app.appId,
-          appName: app.name,
-          ...(windowImage && { windowImage }),
-          verify: async verifySignal => {
-            const [current] = await platform.verify([app], target.windowId, verifySignal)
-            if (current && isSensitive(current)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
-          },
-        },
-      })
-    } catch (error) {
-      await activity?.end(call.sessionID).catch(() => {})
-      throw error
-    }
-
-    const currentApp = async (lockSignal: AbortSignal): Promise<App> => {
-      checkCancelled(lockSignal)
-      const currentApps = await platform.resolve(String(target.pid), lockSignal)
-      checkCancelled(lockSignal)
-      if (!currentApps.length) throw new DesktopError("target_changed", "目标进程已退出或无法核实，请重新列出窗口。")
-      if (currentApps.some(isSensitive)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
-      const current = currentApps[0]
-      if (current.pid !== target.pid || current.appId !== target.appId)
-        throw new DesktopError("target_changed", "PID 的实际应用身份与目标不符，请重新列出窗口。")
-      const verified = await platform.verify(currentApps, target.windowId, lockSignal)
-      checkCancelled(lockSignal)
-      if (verified.some(isSensitive)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
-      return verified[0] ?? current
-    }
+    const stream = await streamManager.start({ sessionID: call.sessionID, source: windowSource(target, captured) })
 
     const readResultJson = (result: { content?: unknown }) => {
       let text: string | undefined
@@ -637,13 +605,13 @@ export function createDesktop(
       async verify(verifySignal) {
         const combined = AbortSignal.any([verifySignal, opSignal])
         checkCancelled(combined)
-        await currentApp(combined)
+        await verifyCaptureWindow(target, captured, combined)
       },
       async observe(observeSignal) {
         const combined = AbortSignal.any([observeSignal, opSignal])
         checkCancelled(combined)
         return withDesktopLock(combined, async () => {
-          const verified = await currentApp(combined)
+          const verified = await verifyCaptureWindow(target, captured, combined)
           const result = await driver.windowState(call.sessionID, verified, {
             target, includeTree: true, includeScreenshot: false,
           }, combined)
@@ -662,36 +630,25 @@ export function createDesktop(
         const combined = AbortSignal.any([actSignal, opSignal])
         checkCancelled(combined)
         return withDesktopLock(combined, async () => {
-          const verified = await currentApp(combined)
-          let inputAction: InputAction
-          if (action.action === "click" || action.action === "scroll") {
-            const active = streamManager.activeWindowStream(call.sessionID, {
-              pid: target.pid, windowId: target.windowId,
-            })
-            if (!active || active.phase !== "connected" || !active.connected || active.framesSent <= 0 ||
-                !active.width || !active.height) {
-              return {
-                result: "refused", code: "stream_unavailable",
-                reason: "该窗口没有已连接并已发送画面的视频流，无法执行实时像素动作。",
-              } satisfies RealtimeActResult
-            }
+          const verified = await verifyCaptureWindow(target, captured, combined)
+          const active = streamManager.activeWindowStream(call.sessionID, target)
+          if (active?.streamId !== stream.streamId || active.phase !== "connected" || !active.connected ||
+              active.framesSent <= 0 || !active.width || !active.height)
+            throw new DesktopError("stream_unavailable", "本次实时运行的视频流已停止、断开或被替换。")
+          const inputAction = toInputAction(action, target, snapshotId)
+          if ("x" in action) {
             if (frameSize.width !== active.width || frameSize.height !== active.height) {
               return {
                 result: "refused", code: "coordinate_mismatch",
                 reason: `模型帧尺寸 ${frameSize.width}×${frameSize.height} 与视频流帧 ${active.width}×${active.height} 不一致。`,
               } satisfies RealtimeActResult
             }
-            inputAction = {
-              ...toInputAction(action, target, snapshotId),
-              videoFrame: { width: active.width, height: active.height },
-            } as InputAction
-          } else {
-            inputAction = toInputAction(action, target, snapshotId)
+            inputAction.videoFrame = { width: active.width, height: active.height }
           }
           const foreground = action.action === "type" && action.method === "unicode"
           const activate = foreground && platform.activate
             ? async () => {
-                await activity?.begin(call.sessionID, "foreground")
+                await activity?.hold(stream.streamId, "foreground")
                 await platform.activate!(verified, target.windowId, combined)
                 const fresh = await platform.verify([verified], target.windowId, combined)
                 checkCancelled(combined)
@@ -714,7 +671,7 @@ export function createDesktop(
               reason: error instanceof Error ? error.message : String(error),
             } satisfies RealtimeActResult
           } finally {
-            if (foreground) await activity?.begin(call.sessionID, "background").catch(() => {})
+            if (foreground) await activity?.hold(stream.streamId, "background").catch(() => {})
           }
           const data = readResultJson(result)
           const effect = typeof data.effect === "string" ? data.effect : undefined
@@ -737,7 +694,6 @@ export function createDesktop(
         if (closed) return
         closed = true
         await streamManager.stop(call.sessionID, stream.streamId).catch(() => {})
-        await activity?.end(call.sessionID).catch(() => {})
       },
     }
   }
@@ -748,8 +704,6 @@ export function createDesktop(
     const signal = AbortSignal.any([call.signal, stop.signal])
     try {
       checkCancelled(signal)
-      if (!mac || !realtimeRuntime)
-        throw new DesktopError("unsupported_platform", "实时 Agent Runtime 仅支持 macOS。")
       if (tool === "realtime_run") {
         const parsed = realtimeRunInput.safeParse(input)
         if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
@@ -819,7 +773,11 @@ export function createDesktop(
   }
 
   return {
-    background: (input: unknown, call: Call) => execute("action", input, call),
+    background: (input: unknown, call: Call) => {
+      if (input && typeof input === "object" && "mode" in input && input.mode === "foreground")
+        return Promise.resolve({ content: JSON.stringify({ code: "invalid_arguments", reason: "该入口仅支持后台操作。" }) })
+      return execute("action", input, call)
+    },
 
     register(editor: Pick<ToolEditor, "namespace" | "add">) {
       editor.namespace({
@@ -845,65 +803,61 @@ export function createDesktop(
         },
         execute: (input, call) => execute("window_state", input, call),
       })
-      if (mac) editor.add({
+      editor.add({
         name: "screenshot", options,
         description: "经独立授权，仅观察整个主屏，可能包含其他应用。返回 desktop-image，不能用于窗口输入。只需目标窗口时使用 window_state。",
         input: z.toJSONSchema(screenshotInput, { target: "draft-7" }),
         execute: (input, call) => execute("screenshot", input, call),
       })
-      if (mac && streamManager) {
-        editor.add({
-          name: "stream_start", options,
-          description: "开始无音频的 H.264 实时视频流，经本机回环 WebRTC 发布到 signalingUrl/previewUrl；附带 control DataChannel 用于关键帧请求、动态码率和统计查询。指定 target 复用该应用的 desktop 授权；指定 display:\"primary\" 走 desktop_display 授权。立即返回，不创建快照；窗口流返回 coordinateSpace 映射（frame/windowImage/scale），有已连接视频流时可用最新帧内像素 x、y 加 coordinateSpace:\"video-frame\" 操作，并用无截图 window_state 刷新 snapshotId。同一会话新流会替换旧流，目标变化或会话结束时自动停止。",
-          input: z.toJSONSchema(streamStartInput, { target: "draft-7" }),
-          execute: (input, call) => executeStream("stream_start", input, call),
-        })
-        editor.add({
-          name: "stream_status", options,
-          description: "查看当前会话的视频流状态、连接状态、分辨率与发送统计。省略 streamId 返回本会话的全部记录；停止或失败后保留最后状态。",
-          input: z.toJSONSchema(streamIdInput, { target: "draft-7" }),
-          execute: (input, call) => executeStream("stream_status", input, call),
-        })
-        editor.add({
-          name: "stream_stop", options,
-          description: "停止指定视频流；省略 streamId 时停止当前会话全部活跃视频流，并释放采集进程、WebRTC 连接和本地信令端口。",
-          input: z.toJSONSchema(streamIdInput, { target: "draft-7" }),
-          execute: (input, call) => executeStream("stream_stop", input, call),
-        })
-      }
-      if (mac && realtimeRuntime) {
-        editor.add({
-          name: "realtime_run", options,
-          description: "仅 macOS。对指定窗口建立实时观察—模型决策—后台操作—验证闭环，直到模型 done、用户取消、超时、达到步数上限或连续失败。background:true 时在授权、建流和首帧完成后立即返回 runId，结束时自动向当前会话注入 synthetic 结果消息并保留 realtime_status/realtime_stop；默认 false 则等待结束。开始时一次性申请该窗口的 desktop 应用授权，后续动作不逐次询问；动作仍经过白名单、坐标边界与无截图 window_state 刷新 snapshotId，像素坐标使用 video-frame。默认最多 30 步、120 秒、2 fps，并启用画面去重与动态降帧；仅后台操作，不切换窗口、不执行任意脚本。返回 runId、status、steps、summary、lastFrameSeq、stopReason 与动作日志。",
-          input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
-          execute: (input, call) => executeRealtime("realtime_run", input, call),
-        })
-        editor.add({
-          name: "realtime_status", options,
-          description: "仅 macOS。按 runId 返回实时运行的阶段、步数、最近动作、帧序号、模型连接状态和停止原因；省略 runId 返回当前会话的运行记录。",
-          input: z.toJSONSchema(realtimeStatusInput, { target: "draft-7" }),
-          execute: (input, call) => executeRealtime("realtime_status", input, call),
-        })
-        editor.add({
-          name: "realtime_stop", options,
-          description: "仅 macOS。停止指定 runId 或当前会话全部活跃实时运行，释放视频流、帧解码与模型请求；省略 runId 时停止当前会话全部运行。",
-          input: z.toJSONSchema(realtimeStopInput, { target: "draft-7" }),
-          execute: (input, call) => executeRealtime("realtime_stop", input, call),
-        })
-      }
+      editor.add({
+        name: "stream_start", options,
+        description: "开始无音频 H.264 WebRTC 视频流。指定 target 复用应用 desktop 授权；指定 display:\"primary\" 走 desktop_display 授权。Windows 需要含 libx264 的 ffmpeg。返回本机 signalingUrl/previewUrl，须连接接收端才会发送画面。窗口流返回 coordinateSpace 映射，可用最新帧 x、y 加 coordinateSpace:\"video-frame\" 和窗口快照操作。同一会话新流替换旧流，目标变化或会话结束时停止。",
+        input: z.toJSONSchema(streamStartInput, { target: "draft-7" }),
+        execute: (input, call) => executeStream("stream_start", input, call),
+      })
+      editor.add({
+        name: "stream_status", options,
+        description: "查看当前会话的视频流状态、连接状态、分辨率与发送统计。省略 streamId 返回本会话的全部记录；停止或失败后保留最后状态。",
+        input: z.toJSONSchema(streamIdInput, { target: "draft-7" }),
+        execute: (input, call) => executeStream("stream_status", input, call),
+      })
+      editor.add({
+        name: "stream_stop", options,
+        description: "停止指定视频流；省略 streamId 时停止当前会话全部活跃视频流，并释放采集进程、WebRTC 连接和本地信令端口。",
+        input: z.toJSONSchema(streamIdInput, { target: "draft-7" }),
+        execute: (input, call) => executeStream("stream_stop", input, call),
+      })
+      editor.add({
+        name: "realtime_run", options,
+        description: "对指定窗口持续观察、调用视觉模型、按白名单执行后台操作并验证。background:true 时授权、建流和首帧完成后返回 runId，结束时唤醒原会话；默认等待结果。一次性申请 desktop 应用授权。Windows 需要含 libx264 的 ffmpeg，支持点击、UIA 翻页、单键、显式整值替换、等待和结束。默认最多 30 步、120 秒、2 fps，自动去重降帧。返回状态、摘要、停止原因与动作日志。",
+        input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
+        execute: (input, call) => executeRealtime("realtime_run", input, call),
+      })
+      editor.add({
+        name: "realtime_status", options,
+        description: "按 runId 返回实时运行的阶段、步数、最近动作、帧序号、模型连接状态和停止原因；省略 runId 返回当前会话的运行记录。",
+        input: z.toJSONSchema(realtimeStatusInput, { target: "draft-7" }),
+        execute: (input, call) => executeRealtime("realtime_status", input, call),
+      })
+      editor.add({
+        name: "realtime_stop", options,
+        description: "停止指定 runId 或当前会话全部活跃实时运行，释放视频流、帧解码与模型请求；省略 runId 时停止当前会话全部运行。",
+        input: z.toJSONSchema(realtimeStopInput, { target: "draft-7" }),
+        execute: (input, call) => executeRealtime("realtime_stop", input, call),
+      })
       for (const [tool, definition] of Object.entries(actionTools)) {
         const positioned = tool === "click" || tool === "scroll"
         const supportsForeground = tool !== "set_value" && tool !== "launch"
-        const schema = mac && tool === "click" ? macClickInput
-          : mac && tool === "type" ? macTypeInput
+        const schema = mac && tool === "type" ? macTypeInput
           : mac && tool === "key" ? macKeyInput
-          : supportsForeground && !mac ? definition.input.extend({ mode: common.mode }) : definition.input
+          : definition.input
         editor.add({
-          name: tool, options, description: definition.description + (mac && supportsForeground
-            ? " 默认后台。用户同意接管并授予前台授权后，显式传 mode:\"foreground\"；投递前会置前并复核目标窗口焦点，失败则停止。" : ""),
+          name: tool, options, description: definition.description + (!supportsForeground ? "" : mac
+            ? " 默认后台。用户同意接管并授予前台授权后，显式传 mode:\"foreground\"；投递前会置前并复核目标窗口焦点，失败则停止。"
+            : " 默认后台。用户同意接管后须先将目标窗口置前，观察确认 focused:true，再显式传 mode:\"foreground\"。失焦即停止。"),
           input: {
             ...z.toJSONSchema(schema, { target: "draft-7" }),
-            ...(mac && tool === "click" && {
+            ...(tool === "click" && {
               if: { required: ["modifiers"] },
               then: { required: ["mode", "x", "y"], properties: { mode: { const: "foreground" } } },
             }),
@@ -926,23 +880,21 @@ export function createDesktop(
     },
 
     async hasActiveRealtime(id: string) {
-      return Boolean(realtimeRuntime?.store.active(id).length)
+      return Boolean(realtimeRuntime.store.active(id).length)
     },
 
     async endSession(id: string, force = false) {
-      if (realtimeRuntime) {
-        if (!force && realtimeRuntime.store.active(id).length) return
-        await realtimeRuntime.stopSession(id)
-      }
-      if (streamManager) await streamManager.endSession(id)
+      if (!force && realtimeRuntime.store.active(id).length) return
+      await realtimeRuntime.stopSession(id)
+      await streamManager.endSession(id)
       if (driver instanceof DesktopError || stop.signal.aborted) return
       await withDesktopLock(undefined, () => driver.endSession(id))
     },
 
     async dispose() {
       stop.abort()
-      if (realtimeRuntime) await realtimeRuntime.dispose()
-      if (streamManager) await streamManager.dispose()
+      await realtimeRuntime.dispose()
+      await streamManager.dispose()
       if (!(driver instanceof DesktopError)) await withDesktopLock(undefined, () => driver.shutdown())
     },
   }

@@ -136,6 +136,7 @@ test("display stream publishes H264 over WebRTC without audio and enforces token
 
     const client = new RTCPeerConnection({
       iceServers: [], iceUseDefaultStunServer: false, iceGatheringCompletion: "standard",
+      iceInterfaceAddresses: { udp4: "127.0.0.1" }, iceUseTcp: false,
       codecs: { video: [useH264()], audio: [] },
     })
     let packets = 0
@@ -428,7 +429,43 @@ test("desktop registers stream tools, routes permissions, and cleans up streams"
 })
 
 
-test("stream activity glow turns off after stream stop", async () => {
+test("stopping a stream before the warning is ready never launches capture", async () => {
+  const { capture, captures } = fakeCaptureFactory()
+  const warning = Promise.withResolvers<void>()
+  const activity = new Activity(() => ({
+    async send(command) { if (command === "foreground") await warning.promise },
+    close() {},
+  }))
+  const manager = new StreamManager({ captureFactory: capture, activity })
+  const starting = manager.start({ sessionID: "S", source: { kind: "display", display: "primary" } })
+  await manager.stop("S")
+  warning.resolve()
+  await expect(starting).rejects.toMatchObject({ code: "stream_unavailable" })
+  expect(captures).toHaveLength(0)
+  await manager.dispose()
+  activity.close()
+})
+
+if (process.platform === "win32") test("a missing Windows FFmpeg fails before launching capture and clears its warning", async () => {
+  const original = process.env.FFMPEG_PATH
+  const commands: string[] = []
+  const activity = new Activity(() => ({ async send(command) { commands.push(command) }, close() {} }))
+  const manager = new StreamManager({ binary: "nonexistent-helper.exe", activity })
+  try {
+    process.env.FFMPEG_PATH = "X:\\nonexistent\\missing-ffmpeg.exe"
+    await expect(manager.start({ sessionID: "S", source: { kind: "display", display: "primary" } }))
+      .rejects.toMatchObject({ code: "stream_unavailable", message: expect.stringContaining("FFMPEG_PATH") })
+    expect(commands).toEqual(["foreground", "off"])
+    expect((await manager.status("S")).streams).toHaveLength(0)
+  } finally {
+    if (original === undefined) delete process.env.FFMPEG_PATH
+    else process.env.FFMPEG_PATH = original
+    await manager.dispose()
+    activity.close()
+  }
+})
+
+test("primary stream keeps its foreground warning through tool switches until stopped", async () => {
   const commands: string[] = []
   const activity = new Activity(() => ({
     async send(command) { commands.push(command) },
@@ -440,9 +477,12 @@ test("stream activity glow turns off after stream stop", async () => {
     const started = await manager.start({
       sessionID: "S", source: { kind: "display", display: "primary" },
     })
-    expect(commands).toEqual(["background"])
+    await activity.begin("S", "background")
+    await activity.finish()
+    await activity.before({ sessionID: "S", tool: "read" })
+    expect(commands).toEqual(["foreground"])
     await manager.stop("S", started.streamId)
-    expect(commands).toEqual(["background", "off"])
+    expect(commands).toEqual(["foreground", "off"])
     expect(captures[0].stopped).toBe(true)
   } finally {
     await manager.dispose()

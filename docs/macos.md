@@ -4,13 +4,13 @@
 
 ## 1. 安装
 
-使用 Apple Silicon 原生终端，准备好 Xcode Command Line Tools（缺少时运行 `xcode-select --install`）。从 [GitHub Release](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.4.1) 下载以下两个附件，放在同一目录，先校验，再解压到要长期保留的位置：
+使用 Apple Silicon 原生终端，准备好 Xcode Command Line Tools（缺少时运行 `xcode-select --install`）。从 [GitHub Release](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.5.0) 下载以下两个附件，放在同一目录，先校验，再解压到要长期保留的位置：
 
 ```sh
-shasum -a 256 -c opencode-computer-use-0.4.1-darwin-arm64.tar.gz.sha256
+shasum -a 256 -c opencode-computer-use-0.5.0-darwin-arm64.tar.gz.sha256
 mkdir -p "$HOME/.local/share/opencode-plugins"
-tar -xzf opencode-computer-use-0.4.1-darwin-arm64.tar.gz -C "$HOME/.local/share/opencode-plugins"
-cd "$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.1-darwin-arm64"
+tar -xzf opencode-computer-use-0.5.0-darwin-arm64.tar.gz -C "$HOME/.local/share/opencode-plugins"
+cd "$HOME/.local/share/opencode-plugins/opencode-computer-use-0.5.0-darwin-arm64"
 ```
 
 从 Git 安装可直接进入仓库根目录，从这里开始：
@@ -30,7 +30,7 @@ bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'
 
 ```json
 {
-  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.4.1-darwin-arm64"],
+  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.5.0-darwin-arm64"],
   "permissions": [
     { "action": "desktop", "resource": "*", "effect": "ask" },
     { "action": "desktop_foreground", "resource": "*", "effect": "ask" },
@@ -49,7 +49,7 @@ bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'
 发布包和仓库包含 `skills/computer-use/SKILL.md`，用于约束“控件树优先、必要时截图、操作后回读”的工作流，推荐随插件安装。复制到 OpenCode 全局技能目录，或项目内的 `.opencode/skills/`：
 
 ```sh
-plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.1-darwin-arm64"
+plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.5.0-darwin-arm64"
 skills_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
 mkdir -p "$skills_dir"
 cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
@@ -69,7 +69,7 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
 | 指定窗口输入 | `click` 左键单击、`type` 插入、`set_value` 整值替换、`key` 按键、`scroll` 单单位滚动。传回原始 `target` 和最新 `snapshotId`，优先用 `elementToken`。macOS 的 `key` 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）；Windows 必须提供控件令牌。坐标仅限点击、滚动，使用这次窗口截图内的像素。原生单行文本框不支持整值替换。 |
 | 主屏观察 | `screenshot({mode:"foreground", display:"primary"})` 仅返回主屏图，不能作为输入快照。 |
 | 实时视频流 | `stream_start({target})` 或 `stream_start({display:"primary"})` 启动无音频 H.264 WebRTC 流并返回 `previewUrl`；可选 `adaptiveBitrate` 开启自动码率。连接后附带 `control` DataChannel，可请求关键帧、设置码率或查询统计。窗口流返回 `coordinateSpace` 映射，连接后可用最新视频帧坐标配 `coordinateSpace:"video-frame"` 操作，并用无截图 `window_state` 刷新 `snapshotId`。`stream_status` 查看状态、控制通道与吞吐；`stream_stop` 停止并释放资源。同一会话新流替换旧流，目标变化、会话结束或插件卸载时自动停止。 |
-| 实时 Agent Runtime | `realtime_run({target, goal, model})` 在单次调用内持续看帧、由视觉模型输出 JSON 动作并后台执行，支持 `click`、`scroll`、`type`、`key`、`wait`、`done`。开始时一次性申请 `desktop` 授权，之后每步无截图刷新快照，像素坐标走 `video-frame` 映射；默认 2 fps、30 步、120 秒。仅 macOS、仅后台、单窗口；模型输出非法或越界时拒绝并重试一次，连续失败、窗口变化、敏感应用、超时或取消立即停止。默认启用画面去重与动态降帧：画面未变化时不重复向模型附图片，静止或模型变慢时自动降低送模/解码帧率。`realtime_status` 查看运行状态，`realtime_stop` 停止并清理流、ffmpeg 与模型请求。 |
+| 实时 Agent Runtime | `realtime_run({target, goal, model})` 在单次调用内持续看帧、由视觉模型输出 JSON 动作并后台执行。macOS 支持 `click`、`scroll`、`type`、`key`、`wait`、`done`。开始时一次性申请 `desktop` 授权，之后每步无截图刷新快照，像素坐标走 `video-frame` 映射；默认 2 fps、30 步、120 秒。每次只操作一个窗口；模型输出非法或越界时拒绝并重试一次，连续失败、窗口变化、敏感应用、超时或取消立即停止。默认启用画面去重与动态降帧：画面未变化时不重复向模型附图片，静止或模型变慢时自动降低送模/解码帧率。`realtime_status` 查看运行状态，`realtime_stop` 停止并清理流、ffmpeg 与模型请求。 |
 
 实时 Agent Runtime 的模型凭证不落盘、不写入日志，通过环境变量或插件选项复用：`OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY`，或 `<PROVIDER_ID>_BASE_URL`、`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY`）。插件选项可配置 `realtime.defaultModel` 与 `realtime.providers`。第一版仅支持兼容 OpenAI Chat Completions 的图像输入接口，且仅后台操作。
 

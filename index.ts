@@ -8,7 +8,7 @@ import type { RealtimeHooks } from "./src/realtime/types"
 export default Plugin.define({
   id: "computer-use",
   async setup(ctx) {
-    const activity = process.platform === "darwin" ? new Activity() : undefined
+    const activity = new Activity()
     let providerList: unknown
     try {
       providerList = await ctx.provider.list()
@@ -56,7 +56,7 @@ export default Plugin.define({
       throw error
     })
 
-    const hook = activity && await ctx.tool.hook("execute.before", event => activity.before(event))
+    const hook = await ctx.tool.hook("execute.before", event => activity.before(event))
     const subscription = new AbortController()
     const events = ctx.event.subscribe({
       signal: subscription.signal,
@@ -67,11 +67,11 @@ export default Plugin.define({
     })
     const watching = (async () => {
       for await (const event of events) {
-        if (event.type === "permission.asked") continue
         const sessionID = event.data.sessionID
+        await activity.end(sessionID)
+        if (event.type === "permission.asked") continue
         const deleted = event.type === "session.deleted"
         if (!deleted && await desktop.hasActiveRealtime(sessionID)) continue
-        await activity?.end(sessionID)
         await desktop.endSession(sessionID, deleted).catch(() => console.error("[computer-use] Driver session cleanup failed"))
       }
     })().catch(error => {
@@ -80,7 +80,7 @@ export default Plugin.define({
 
     return async () => {
       subscription.abort()
-      await Promise.all([watching, hook?.dispose(), desktop.dispose()]).finally(() => activity?.close())
+      await Promise.all([watching, hook.dispose(), desktop.dispose()]).finally(() => activity.close())
     }
   },
 })

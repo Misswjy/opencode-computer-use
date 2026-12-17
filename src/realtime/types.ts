@@ -5,6 +5,9 @@ export type RealtimeModelRef = { providerID: string; modelID: string }
 
 export type RealtimeAction =
   | { thought?: string; action: "click"; x: number; y: number }
+  | { thought?: string; action: "click"; elementToken: string }
+  | { thought?: string; action: "scroll"; elementToken: string; direction: "up" | "down" | "left" | "right"; by: "page" }
+  | { thought?: string; action: "set_value"; elementToken: string; value: string }
   | {
       thought?: string
       action: "scroll"

@@ -6,7 +6,7 @@ import {
 } from "werift"
 import type { Activity } from "./activity"
 import { DesktopError } from "./errors"
-import { binary as defaultBinary } from "./helper"
+import { binary as defaultBinary, ffmpegPath } from "./helper"
 import { PREVIEW_HTML } from "./stream-page"
 
 export type CaptureConfig = {
@@ -268,7 +268,13 @@ export function createCaptureParser(
 
 export function defaultCaptureFactory(binary: string): CaptureFactory {
   return (args, callbacks) => {
-    const child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"] })
+    const ffmpeg = process.platform === "win32" ? Bun.which(ffmpegPath()) : undefined
+    if (ffmpeg === null)
+      throw new DesktopError("stream_unavailable", "Windows 视频流需要带 libx264 的 ffmpeg，请放入插件 bin 目录或配置 FFMPEG_PATH、PATH。")
+    const child = spawn(binary, args, {
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+      ...(ffmpeg && { env: { ...process.env, FFMPEG_PATH: ffmpeg } }),
+    })
     let stderr = ""
     let ended = false
     let failed = false
@@ -386,6 +392,8 @@ export class StreamManager {
     })
     void ready.catch(() => {})
     try {
+      await this.activity?.hold(id, input.source.kind === "display" ? "foreground" : "background")
+      if (record.terminal) throw new DesktopError("stream_unavailable", "视频流在启动期间已停止。")
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -448,9 +456,6 @@ export class StreamManager {
       if (record.terminal) throw new DesktopError("stream_unavailable", "视频流在启动期间已停止。")
       record.phase = "waiting"
       this.startVerification(record)
-      await this.activity?.begin(input.sessionID, "background")
-      // 流是长生命周期状态，阶段留在 phases 中；running 只表示当前队列动作。
-      await this.activity?.finish()
       return this.publicRecord(record)
     } catch (error) {
       const details = errorDetails(error)
@@ -643,6 +648,7 @@ export class StreamManager {
   private async finish(record: StreamRecord, phase: StreamPhase, reason?: string, error?: CaptureError) {
     if (record.terminal) return this.publicRecord(record)
     record.terminal = true
+    record.rejectReady?.(new DesktopError("stream_unavailable", reason ?? "视频流在启动期间已停止。"))
     record.cleaning = true
     record.phase = phase
     record.stoppedAt = new Date().toISOString()
@@ -659,7 +665,7 @@ export class StreamManager {
       record.server = undefined
     }
     record.cleaning = false
-    if (phase === "stopped" || phase === "failed") await this.activity?.end(record.sessionID)
+    await this.activity?.end(record.id)
     return this.publicRecord(record)
   }
 
@@ -674,6 +680,11 @@ export class StreamManager {
     const codec = useH264()
     const pc = new RTCPeerConnection({
       iceServers: [],
+      iceInterfaceAddresses: { udp4: "127.0.0.1" },
+      iceUseTcp: false,
+      // Keep video and control on one transport. Closing the extra UDP socket during
+      // negotiation on Windows/Bun 1.3 can break subsequent DTLS sends.
+      bundlePolicy: "max-bundle",
       iceUseDefaultStunServer: false,
       iceGatheringCompletion: "standard",
       codecs: { video: [codec], audio: [] },

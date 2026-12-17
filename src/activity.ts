@@ -7,7 +7,7 @@ type Mode = "background" | "foreground"
 type Command = Mode | "off" | "hide" | "renew"
 
 function openGlow() {
-  const child = spawn(binary, ["glow"], { stdio: ["pipe", "pipe", "inherit"] })
+  const child = spawn(binary, ["glow"], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
   const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
   child.on("error", error => console.error("[computer-use] glow:", error.message))
   child.stdin.on("error", () => child.kill())
@@ -15,7 +15,7 @@ function openGlow() {
     async send(command: Command) {
       child.stdin.write(`${command}\n`)
       if ((await replies.next()).value !== command)
-        throw new DesktopError("helper_failed", "桌面提示未就绪，请重新构建 macOS helper。")
+        throw new DesktopError("helper_failed", "桌面提示未就绪，请重新构建当前平台的 helper。")
     },
     close() { child.stdin.end() },
   }
@@ -49,8 +49,12 @@ export class Activity {
   }
 
   async begin(sessionID: string, mode: Mode) {
-    this.phases.set(sessionID, mode)
     this.running = mode
+    await this.hold(sessionID, mode)
+  }
+
+  async hold(id: string, mode: Mode) {
+    this.phases.set(id, mode)
     await this.render()
   }
 

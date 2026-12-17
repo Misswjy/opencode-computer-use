@@ -1,6 +1,6 @@
 # 实时视频流方案：无音频 WebRTC 演进
 
-**状态：P0 已实现；P1 的控制通道、动态/自适应码率、吞吐指标、消费端订阅客户端、只读 JPEG 看屏桥接和视频帧坐标解耦已实现；具体实时模型接入与 P2 待实施。** 当前插件在 macOS 上提供 9 个按需观察与操作工具，窗口截图和主屏截图都是一次性快照；本次改动新增 3 个无音频 WebRTC 实时视频流工具（共 12 个），不改动现有工具契约和“最新快照才能输入”规则。窗口流元数据提供 `coordinateSpace` 映射（`video-frame` 帧像素 → `window-image` 网格），`click`/`scroll` 可传 `coordinateSpace:"video-frame"` 与最新帧内 `x,y`，配无截图 `window_state` 刷新的 `snapshotId` 使用；有视频流时视觉定位不再需要窗口截图。首批范围为 macOS Apple Silicon，Windows 后续补齐。
+**状态：macOS Apple Silicon 和 Windows 11 x64 已提供本机窗口流、主屏流与[实时 Agent](./realtime-agent-runtime.md)。** 两端共享控制通道、动态码率、吞吐指标、订阅客户端、JPEG 解码和帧坐标映射。视频流不生成输入快照，窗口像素操作仍须配最新 `window_state` 的 `snapshotId`。Windows 的后台滚动仅支持 UIA 控件翻页。
 
 ## 1. 目标与非目标
 
@@ -17,7 +17,7 @@
 - 不做语音输入、不采集麦克风、不做音频回传。
 - 不直接对接某一家云模型；P0 只交付通用发布端，模型桥接放到 P1。
 - 不替换 `window_state`、`screenshot` 或现有输入工具：动作仍必须携带同一窗口的最新 `snapshotId`。
-- 不做 Windows（P2 使用 Windows Graphics Capture + Media Foundation 接入同一 WebRTC 层）。
+- P0 先实现 macOS，Windows 采集与编码见第 8 节。
 - 不做远程公网接入所需的 TURN 和中继鉴权；P0 只监听本机回环地址。
 
 ## 2. 总体架构
@@ -175,7 +175,7 @@ P0 已按以下范围落地：`helper/Stream.swift`（ScreenCaptureKit + VideoTo
 | `src/desktop.ts` | 注册 3 个流工具，接入解析、授权、目标复核、排队与会话清理 |
 | `package.json` / `bun.lock` | 增加 `werift` 依赖 |
 | `THIRD_PARTY_NOTICES.md` | 补充 werift 等第三方许可说明 |
-| `scripts/macos.ts` | 发布包文件清单加入新 helper 与源码文件 |
+| `scripts/release.ts` | 两端源码包分别包含平台 helper 及共享代码 |
 | `README.md`、`docs/macos.md`、`skills/computer-use/SKILL.md` | 更新工具数量、接口说明、权限与使用约束 |
 | `test/stream.test.ts` 等 | 新增单元与 loopback 验收测试 |
 
@@ -206,7 +206,9 @@ P0 已按以下范围落地：`helper/Stream.swift`（ScreenCaptureKit + VideoTo
 
 ### P2：Windows 与远程接入
 
-- Windows 11 使用 WGC + Media Foundation／OpenH264 接入同一 WebRTC 层。
+- Windows 11 已实现：[WGC 采集](../helper/windows/Stream.cs)通过 `CreateForWindow` 绑定 HWND 或 `CreateForMonitor` 绑定主屏，不采集光标。按 DWM 物理边界裁去窗口外沿，尺寸变化时结束采集。隐藏、最小化、归属或 DPI 变化后停止流。
+- [编码器](../helper/windows/Encoder.cs)把 BGRA 通过管道送入用户安装的 FFmpeg `libx264`，从 FLV 视频标签提取 AVC 参数集、关键帧标志和 AVCC 访问单元。FFmpeg 命令行无法在线指定下一个 IDR 或重设码率，收到请求时在帧边界重建编码器，保持流 ID、时间基准和 WebRTC 连接。没有临时视频文件。
+- Windows 定位图使用内缩一像素的物理窗口尺寸和 Driver 缩放规则。仅控件树快照缺少原生截图上下文时，像素投递前本机补取窗口图并核对尺寸，不返给客户端或模型。主屏流无输入映射。
 - 远程消费场景增加 STUN／TURN、鉴权和更细的访问控制。
 
 ## 9. 验收标准

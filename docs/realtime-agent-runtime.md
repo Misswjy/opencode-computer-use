@@ -1,6 +1,6 @@
 # 实时 Agent Runtime 设计方案（插件内闭环）
 
-**状态：第一版 MVP 已在插件内实现。** 仅 macOS、仅单窗口、仅后台操作；提供 OpenAI 兼容图像输入模型适配器与 `desktop_realtime_run`、`desktop_realtime_status`、`desktop_realtime_stop` 三个工具。已实现画面去重（画面未变化时不重复向模型附图片）与动态降帧（按画面变化和模型延迟调整送模频率与 `FrameBridge` 解码帧率）。实现说明与后续扩展仍以本文档为基线。
+**状态：macOS Apple Silicon 和 Windows 11 x64 已实现单窗口实时 Agent。** 提供 OpenAI 兼容图像模型适配器与 `desktop_realtime_run`、`desktop_realtime_status`、`desktop_realtime_stop` 三个工具，支持画面去重和动态降帧。Windows 仅后台操作，需要含 `libx264` 的 FFmpeg，详见[安装指南](./windows.md)。
 
 目标：在 `opencode-computer-use` 插件内增加一个由单次工具调用承载的实时观察—决策—操作—验证闭环，让模型可以持续看窗口画面并操作，接近 “freefall” 式体验。现有按需截图、视频流和 `video-frame` 坐标输入能力保持不变，作为底层设施复用。
 
@@ -8,7 +8,7 @@
 
 已有基础：
 
-- `helper/Stream.swift` + `src/stream.ts`：macOS 窗口/主屏无音频 H.264 WebRTC 推流；窗口流在 `stream_start`、`stream_status` 和 `control` 的 `ready` 中返回 `coordinateSpace` 映射（`video-frame` 帧像素 → `window-image` 网格）。
+- `helper/Stream.swift`、`helper/windows/Stream.cs` 与 `src/stream.ts`：窗口/主屏无音频 H.264 WebRTC 推流；窗口流返回 `coordinateSpace` 映射（`video-frame` 帧像素 → `window-image` 网格）。Windows 0.76.2 的控件树读取无法保证保留原生截图上下文，投递帧像素前会按需在本机刷新该上下文，不向模型附加定位图。
 - `src/stream-client.ts`：WebRTC answerer 客户端，重组 H.264 Annex B 帧。
 - `src/frame-bridge.ts` + `scripts/stream-frames.ts`：`ffmpeg` 解码为最新 JPEG，当前由外部 CLI 进程消费。
 - `src/desktop.ts` / `src/driver.ts`：`window_state` 无截图读取可刷新 `snapshotId` 与控件令牌；`click`/`scroll` 支持 `coordinateSpace:"video-frame"`，用最新视频帧坐标操作窗口。
@@ -56,7 +56,7 @@ OpenCode 会话
 
 ## 4. 工具接口草案
 
-在 `desktop` 命名空间新增（仅 macOS，复用现有 `target` 结构）：
+在 `desktop` 命名空间提供以下工具，复用现有 `target` 结构：
 
 ### 4.1 `realtime_run`
 
@@ -124,10 +124,11 @@ realtime_run({
 
 | 动作 | 字段 | 执行方式 |
 |---|---|---|
-| `click` | `x,y` | `coordinateSpace:"video-frame"` + 最新无截图 `snapshotId` |
-| `scroll` | `x,y,direction,by` | 同上 |
-| `type` | `text, elementToken?` | 微信前台 `unicode` 或编辑控件 |
-| `key` | `combo, elementToken?` | 窗口级按键或控件令牌 |
+| `click` | `x,y` 或 Windows `elementToken` | 视频帧像素或控件单击，Windows Chromium 拒绝后台点击 |
+| `scroll` | `direction,by` 和对应定位 | macOS 使用 `x,y`；Windows 使用可滚动控件 `elementToken` 和 `by:"page"` |
+| `type` | `text, elementToken` | macOS 编辑控件或单独授权的微信前台 `unicode` |
+| `set_value` | `value, elementToken` | Windows，仅在用户明确要求时替换整个控件值 |
+| `key` | `combo, elementToken?` | macOS 窗口级按键或控件令牌；Windows 需控件令牌且仅单键 |
 | `wait` | `ms`（上限如 2000） | 等待下一帧 |
 | `done` | `summary` | 结束 run |
 
@@ -223,10 +224,10 @@ realtime_run 调用
 
 ## 10. 第一版 MVP 范围
 
-- 仅 macOS；
+- macOS Apple Silicon、Windows 11 x64；
 - 仅单窗口 `target`，不支持主屏流自动操作；
 - 一个模型适配器实现；
-- 动作：`click`、`scroll`、`type`、`key`、`wait`、`done`；
+- 动作按平台白名单校验，见上表；
 - 默认最多 30 步、120 秒、2 fps 送模；
 - 不开放任意脚本、拖拽、多窗口切换、跨应用操作；
 - 不修改 OpenCode 核心。

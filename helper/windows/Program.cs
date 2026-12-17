@@ -7,7 +7,7 @@ using System.Text;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
-internal static class Program
+internal static partial class Program
 {
     const uint QueryLimitedInformation = 0x1000;
     const int NoPackage = 15700;
@@ -38,6 +38,13 @@ internal static class Program
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
@@ -45,6 +52,13 @@ internal static class Program
 
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static readonly StringComparer Equal = StringComparer.OrdinalIgnoreCase;
+
+    static bool Visible(IntPtr window)
+    {
+        int cloaked;
+        return IsWindowVisible(window) && !IsIconic(window)
+            && DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int)) == 0 && cloaked == 0;
+    }
 
     static int? Integrity(IntPtr process)
     {
@@ -121,7 +135,7 @@ internal static class Program
         }
     }
 
-    static object Identify(int pid, string query, IntPtr window)
+    static object Identify(int pid, string query, IntPtr window, int? pixelX = null, int? pixelY = null)
     {
         int session;
         if (!ProcessIdToSessionId(pid, out session) || session != Session) return null;
@@ -159,6 +173,7 @@ internal static class Program
             uint? dpi = null;
             string windowClass = null;
             object windowSize = null;
+            bool focused = false;
             if (window != IntPtr.Zero)
             {
                 int owner;
@@ -173,10 +188,21 @@ internal static class Program
                 Rect rect;
                 if (DwmGetWindowAttribute(window, ExtendedFrameBounds, out rect, Marshal.SizeOf(typeof(Rect))) == 0
                     && rect.Right > rect.Left && rect.Bottom > rect.Top)
+                {
                     windowSize = new { width = rect.Right - rect.Left, height = rect.Bottom - rect.Top };
+                    focused = GetForegroundWindow() == window;
+                    if (focused && pixelX.HasValue && pixelY.HasValue)
+                    {
+                        // 0.76.2 maps window bitmap pixels from a one-pixel inset of the DWM frame.
+                        var point = new System.Drawing.Point(rect.Left + 1 + pixelX.Value, rect.Top + 1 + pixelY.Value);
+                        focused = GetAncestor(WindowFromPoint(point), Root) == window;
+                    }
+                }
             }
             int? hostIntegrity = window == IntPtr.Zero ? null : Integrity(Process.GetCurrentProcess().Handle);
-            return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), hostIntegrity, dpi, windowSize, windowClass };
+            return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), hostIntegrity,
+                dpi, windowSize, windowClass, focused,
+                windowFound = window == IntPtr.Zero || Visible(window) };
         }
         finally { CloseHandle(process); }
     }
@@ -203,13 +229,18 @@ internal static class Program
                     using (process) apps.Add(Identify(process.Id, args[1], IntPtr.Zero));
             }
         }
-        else if ((args.Length == 2 || args.Length == 3) && args[0] == "verify")
+        else if ((args.Length == 2 || args.Length == 3 || args.Length == 5) && args[0] == "verify")
         {
             ulong hwnd = 0;
-            if (args.Length == 3 && (!ulong.TryParse(args[2], out hwnd) || hwnd == 0))
+            if (args.Length >= 3 && (!ulong.TryParse(args[2], out hwnd) || hwnd == 0))
                 return new { code = "target_changed", reason = "Invalid HWND." };
+            int x = 0, y = 0;
+            bool pixel = args.Length == 5;
+            if (pixel && (!int.TryParse(args[3], out x) || !int.TryParse(args[4], out y) || x < 0 || y < 0))
+                return new { code = "bad_args", reason = "Invalid window pixel." };
             foreach (string value in args[1].Split(','))
-                if (int.TryParse(value, out pid)) apps.Add(Identify(pid, null, new IntPtr(unchecked((long)hwnd))));
+                if (int.TryParse(value, out pid)) apps.Add(Identify(pid, null, new IntPtr(unchecked((long)hwnd)),
+                    pixel ? (int?)x : null, pixel ? (int?)y : null));
         }
         else return new { code = "bad_args", reason = "Expected status, installed, resolve or verify." };
         apps.RemoveAll(app => app == null);
@@ -220,6 +251,12 @@ internal static class Program
     static void Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
+        SetProcessDpiAwarenessContext(new IntPtr(-4)); // Per-monitor v2, including the DWM frame crop.
+        if (Environment.UserInteractive && Session != 0 && args.Length > 0)
+        {
+            if (args.Length == 1 && args[0] == "glow") { Glow.Run(); return; }
+            if (args[0] == "stream-window" || args[0] == "stream-display") { StreamVideo(args); return; }
+        }
         Console.WriteLine(new JavaScriptSerializer().Serialize(Run(args)));
     }
 }

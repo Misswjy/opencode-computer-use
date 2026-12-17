@@ -7,7 +7,7 @@ function unavailable(reason: string): never {
   throw new DesktopError("background_unavailable", reason)
 }
 
-function keys(combo: string, mac: boolean) {
+function keys(combo: string, mac: boolean, foreground: boolean) {
   const parts = combo.toLowerCase().split("+").map(part => part.trim())
   const key = parts.pop()!
   const modifiers = mac ? ["cmd", "ctrl", "shift", "option"] : ["ctrl", "shift", "alt", "win"]
@@ -16,8 +16,10 @@ function keys(combo: string, mac: boolean) {
     throw new DesktopError("invalid_arguments", `无效的组合键，当前平台修饰键为 ${modifiers.join("、")}。`)
   }
   // Windows hotkey resolves accelerators across the entire HWND, ignoring the addressed element.
-  if (!mac && parts.length)
+  if (!mac && parts.length && !foreground)
     unavailable("Windows Driver 0.76.2 无法将后台组合键限定到指定控件，可能触发同一窗口内的其他按钮。")
+  if (!mac && parts.length && !/^(ctrl\+[acvxyz]|shift\+(left|right|up|down|home|end))$/.test([...parts, key].join("+")))
+    throw new DesktopError("foreground_unavailable", "Windows 前台组合键仅支持 Ctrl+A/C/V/X/Y/Z 或 Shift+方向键/Home/End。")
   return parts.length ? { name: "hotkey", keys: [...parts, key] } as const : { name: "press_key", key } as const
 }
 
@@ -30,10 +32,12 @@ function point(snapshot: Snapshot, x: number, y: number) {
 
 // Only these literal operations can reach the native bindings. Never copy arbitrary input fields.
 function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
+  const foreground = action.mode === "foreground"
   const token = "elementToken" in action ? action.elementToken : undefined
   const control = token ? snapshot.tokens.get(token) : undefined
   if (token && !control) throw new DesktopError("stale_snapshot", "该令牌不在本次返回的控件中，请重新观察。")
-  if (control?.disabled || control?.password) unavailable("不能向已禁用的控件或密码框投递此动作。")
+  if (control?.disabled || control?.password)
+    throw new DesktopError(foreground ? "foreground_unavailable" : "background_unavailable", "不能向已禁用的控件或密码框投递此动作。")
   const location = "x" in action && action.x !== undefined
     ? point(snapshot, action.x, action.y!)
     : { element_token: token }
@@ -56,6 +60,11 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
       // macOS focus_by_pixel can proceed in background even when focus was not confirmed.
       if (!control) throw new DesktopError("target_focus_unconfirmed", "未能核实编辑焦点，请指定编辑控件令牌。")
       if (!mac) {
+        if (foreground) {
+          if (control.role !== "Edit")
+            throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的 UIA Edit 控件。")
+          return { name: "type_text", element_token: token, text: action.text, literal: true, delay_ms: 0 } as const
+        }
         if (!control.emptyEdit)
           throw new DesktopError("target_focus_unconfirmed", "无法确认 UIA 插入点或字段为空，已停止输入。")
         // Even a read-only Edit advertises set_value. Its WM_CHAR fallback outlives cancellation.
@@ -70,7 +79,7 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
         throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的文本控件。")
       return { name: "type_text", element_token: token, text: action.text, literal: true } as const
     case "key": {
-      const chord = keys(action.combo, mac)
+      const chord = keys(action.combo, mac, foreground)
       if (!token) {
         if (!mac) throw new DesktopError("target_focus_unconfirmed", "未能核实按键焦点，请指定窗口内的控件令牌。")
         return chord
@@ -81,7 +90,9 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
     }
     case "scroll":
       // 0.76.2 uses ScrollAmount_Large* even for by=line, and refuses background x/y on Windows.
-      if (!mac && (!control?.scrollable || action.by !== "page"))
+      if (!mac && foreground && action.x === undefined)
+        throw new DesktopError("foreground_unavailable", "Windows 前台滚动须指定窗口图像或视频帧内的像素坐标。")
+      if (!mac && !foreground && (!control?.scrollable || action.by !== "page"))
         unavailable("Windows 后台只支持对可滚动的 UIA 控件按页滚动。")
       if (action.amount !== 1)
         unavailable("Driver 0.76.2 在取消后仍继续滚动，每次只支持一个滚动单位。")

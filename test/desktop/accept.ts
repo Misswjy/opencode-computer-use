@@ -10,8 +10,9 @@ import { startPair } from "./pair"
 
 const windows = process.platform === "win32"
 const foreground = process.argv.includes("--foreground")
-assert(!foreground || process.platform === "darwin", "前台验收仅支持 macOS")
-const cli = process.argv.slice(2).find(arg => arg !== "--foreground") ?? Bun.which("opencode")
+const video = process.argv.includes("--video")
+assert(!video || windows, "UIA 实时验收需要 Windows")
+const cli = process.argv.slice(2).find(arg => !arg.startsWith("--")) ?? Bun.which("opencode")
 assert(cli, "请把 OpenCode V2 CLI 加入 PATH，或把可执行文件绝对路径作为参数传入。")
 const release = process.env.TEST_PLUGIN_DIR
 const plugin = release ? Bun.pathToFileURL(release + "/") : new URL("../../", import.meta.url)
@@ -34,13 +35,52 @@ async function serverAddress() {
 
 // Speak the streaming OpenAI-compatible protocol so the real server has to pass the
 // Code Mode result (including the actual file bytes) all the way back to a model.
-type Message = { role: string; content: string | null | { type: string; image_url?: { url: string } }[] }
+type Message = { role: string; content: string | null | { type: string; text?: string; image_url?: { url: string } }[] }
 let code = ""
 let answer: Message[] = []
+let decisions = 0
+async function decide(messages: Message[]) {
+  assert.match(String(messages[0].content), /Windows/)
+  const body = messages[1].content
+  const text = typeof body === "string" ? body : body?.find(part => part.type === "text")?.text
+  assert(text)
+  const { controls, frame, window } = JSON.parse(text.slice(text.indexOf("\n") + 1))
+  assert.equal(window.target.windowId, ids.B.windowId)
+  const field = controls.find((e: { label: string }) => e.label === "Edit-B")
+  assert(field?.elementToken)
+  let action
+  switch (++decisions) {
+    case 1: {
+      assert(Array.isArray(body))
+      const uri = body.find(part => part.type === "image_url")?.image_url?.url
+      assert(uri?.startsWith("data:image/jpeg;base64,"))
+      const jpeg = sharp(Buffer.from(uri!.split(",")[1], "base64"))
+      const { width, height } = await jpeg.metadata()
+      assert.deepEqual([width, height], [frame.width, frame.height])
+      const [r,g,b] = await jpeg.extract({ left: width >> 1, top: height >> 1, width: 1, height: 1 }).raw().toBuffer()
+      assert(b > Math.max(r, g) + 100, "视频帧未匹配 B 窗")
+      const scale = width / ids.B.contentWidth
+      action = { action: "click", x: Math.round(72 * scale), y: Math.round(height - 160 * scale) }
+      break
+    }
+    case 2:
+      action = { action: "set_value", elementToken: field.elementToken, value: "视频 987" }
+      break
+    case 3:
+      assert.equal(field.value, "视频 987")
+      action = { action: "scroll", elementToken: controls.find((e: { role: string }) => e.role === "List").elementToken,
+        by: "page", direction: "down" }
+      break
+    default:
+      action = { action: "done", summary: "已核对测试窗口" }
+  }
+  return Response.json({ choices: [{ message: { content: JSON.stringify(action) } }] })
+}
 const model = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   async fetch(request) {
-    const { messages } = await request.json() as { messages: Message[] }
+    const { messages, model } = await request.json() as { messages: Message[]; model: string }
+    if (video && model === "fixture-vision") return decide(messages)
     const done = messages.some(m => m.role === "tool")
     if (done) answer = messages
     const delta = done ? { content: "OK" } : { tool_calls: [{
@@ -66,7 +106,7 @@ function configure({ allow = false, interactive = false, plugins = [plugin.href]
       { action: "desktop_display", resource: "*", effect: "deny" },
       ...(allow ? [{ action: "desktop", resource: appId.replaceAll("\\", "/"), effect: "allow" }] : []),
       ...(interactive ? [
-        { action: "desktop_foreground", resource: appId, effect: "allow" },
+        { action: "desktop_foreground", resource: appId.replaceAll("\\", "/"), effect: "allow" },
         { action: "desktop_display", resource: "primary", effect: "allow" },
       ] : []),
     ],
@@ -79,6 +119,8 @@ function configure({ allow = false, interactive = false, plugins = [plugin.href]
   }))
 }
 
+env.FIXTURE_BASE_URL = `${model.url.origin}/v1`
+env.FIXTURE_API_KEY = "fixture"
 configure()
 const server = spawn(cli, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { ...opts, timeout: 90_000 })
 server.stderr.resume()
@@ -110,16 +152,21 @@ try {
   const initial = await pair.state()
   assert.match(await run(`${list} return list`), /Permission denied: desktop/)
   assert.match(await run(click("background")), /Permission denied: desktop/)
+  if (video) {
+    assert.match(await run(`return await tools.desktop.stream_start({target:${JSON.stringify(target)}})`), /Permission denied: desktop/)
+    assert.match(await run(`return await tools.desktop.realtime_run({target:${JSON.stringify(target)}, goal:"检查测试窗口",
+      model:{providerID:"fixture",modelID:"fixture-vision"}})`), /Permission denied: desktop/)
+    assert.equal(decisions, 0)
+  }
   assert.deepEqual(await pair.state(), initial)
   console.log("PASS desktop 同时拒绝读取和后台点击")
   configure({ allow: true })
   await invoke("api", "post", "/api/location/reload")
   const display = `return await tools.desktop.screenshot({mode:"foreground", display:"primary"})`
-  if (!windows) {
-    assert.match(await run(display), /Permission denied: desktop_display/)
-    assert.match(await run(click("foreground")), /Permission denied: desktop_foreground/)
-    console.log("PASS desktop 允许时，主屏截图和前台输入仍可独立拒绝")
-  }
+  assert.match(await run(display), /Permission denied: desktop_display/)
+  if (video) assert.match(await run(`return await tools.desktop.stream_start({display:"primary"})`), /Permission denied: desktop_display/)
+  assert.match(await run(click("foreground")), /Permission denied: desktop_foreground/)
+  console.log("PASS desktop 允许时，主屏截图和前台输入仍可独立拒绝")
   const snapshots = new Set<string>()
   for (const id of ["A", "B", "A"] as const) {
     if (snapshots.size === 2) await invoke("api", "post", "/api/location/reload")
@@ -216,6 +263,30 @@ try {
     await invoke("api", "post", "/api/location/reload")
   }
   await checkBackground()
+  if (video) {
+    const before = await pair.state()
+    const outcome = await run(`
+      const decode = value => typeof value === "string" ? JSON.parse(value) : value;
+      const result = decode(await tools.desktop.realtime_run({
+        target:${JSON.stringify(target)}, goal:"单击 B 窗按钮一次，把 Edit-B 整个值替换成 视频 987，再向下翻一页。",
+        model:{providerID:"fixture",modelID:"fixture-vision"}, maxSteps:5, timeoutMs:18000, fps:4,
+      }));
+      if (result.status !== "done") return result;
+      const status = decode(await tools.desktop.realtime_status({runId:result.runId}));
+      const {streams} = decode(await tools.desktop.stream_status({}));
+      return {result, status:status.run.status, phase:streams[0].phase, sent:streams[0].stats.framesSent}`)
+    const report = JSON.parse(outcome)
+    assert.equal(report.status, "done", outcome)
+    assert.equal(decisions, 4)
+    assert.equal(report.result.steps, 3)
+    assert(report.sent > 0 && report.phase === "stopped")
+    const { A, B } = await pair.state()
+    assert.deepEqual(A, before.A)
+    assert.equal(B.presses, before.B.presses + 1, outcome)
+    assert.equal(B.text, "视频 987")
+    assert(B.top! > before.B.top!)
+    console.log("PASS 实时 Agent：本地模型收到 B 窗 JPEG，视频坐标单击、UIA 整值替换和翻页均已回读，流已停止")
+  }
   if (release) {
     const catalog = `return search({namespace:"desktop", limit:30}).items.map(item => item.path).sort()`
     const expected = ["click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll", "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows"]
@@ -223,7 +294,7 @@ try {
     assert.deepEqual(JSON.parse(await run(catalog)), expected)
     // Non-interactive `opencode run` rejects ask requests and prints their exact resources.
     const guide = readFileSync(new URL("README.md", plugin), "utf8")
-    const { permissions } = JSON.parse(guide.match(/```json\n([\s\S]+?)\n```/)![1])
+    const { permissions } = JSON.parse(guide.match(/```json\r?\n([\s\S]+?)\r?\n```/)![1])
     const ask = async (program: string, action: string, resource: string) => {
       code = program
       const { stderr } = await invoke("run", "--format", "json", "-m", "fixture/test", "--title", "Ask test", "Observe fixture")
@@ -235,10 +306,10 @@ try {
     await ask(`${list} return list`, "desktop", appId)
     await ask(click("background"), "desktop", appId)
     await ask(display, "desktop_display", "primary")
-    configure({ permissions: [...permissions, { action: "desktop", resource: appId, effect: "allow" }] })
+    configure({ permissions: [...permissions, { action: "desktop", resource: appId.replaceAll("\\", "/"), effect: "allow" }] })
     await invoke("api", "post", "/api/location/reload")
     await ask(click("foreground"), "desktop_foreground", appId)
-    console.log("PASS 安装指南 ask：观察与后台点击共用 Bundle ID，前台输入和主屏单独询问")
+    console.log("PASS 安装指南 ask：观察与后台点击共用 appId，前台输入和主屏单独询问")
     configure({ plugins: [] })
     await invoke("api", "post", "/api/location/reload")
     assert.deepEqual(JSON.parse(await run(catalog)), [])
@@ -250,13 +321,13 @@ try {
     console.log("PASS 发布包十五个工具、卸载后目录清空、重新加载后读取原窗口")
   }
   if (foreground) {
-    const { A, B } = await pair.state()
     // Unlike a physical click, a programmatic activation is considered self-activation
     // by 0.76.2's key_focus_guard during its 2500 ms post-action order watch.
-    await Bun.sleep(2500)
+    if (!windows) await Bun.sleep(2500)
     await pair.state("front-A")
     fronted = true
     assert.equal((await helper.verify(apps, ids.A.windowId, signal))[0].focused, true, "未取得 A 窗焦点")
+    const { A, B } = await pair.state()
     const setup = `
       const target = ${JSON.stringify(target)};
       const mode = "foreground";
@@ -289,7 +360,7 @@ try {
       const frame = await read(true);
       const scale = frame.image.width / ${ids.B.contentWidth};
       const scroll = await tools.desktop.scroll({target, mode, snapshotId:frame.snapshotId,
-        x:Math.round(200*scale), y:Math.round(frame.image.height-35*scale), direction:"down", by:"line", amount:1});
+        x:Math.round(${windows ? 72 : 200}*scale), y:Math.round(frame.image.height-35*scale), direction:"down", by:"line", amount:1});
       return [click, typed, key, shifted, scroll].map(v => typeof v === "string" ? JSON.parse(v) : v)`)
     const results = JSON.parse(output)
     assert.equal(results.length, 5, output)
@@ -306,7 +377,8 @@ try {
     assert.equal(after.B.shiftedDowns, B.shiftedDowns! + 1)
     assert.equal(after.B.downs, B.downs! + 1)
     assert.equal(after.B.ups, B.ups! + 1)
-    assert(after.B.wheels! > B.wheels!)
+    if (windows) assert(after.B.top! > B.top!, JSON.stringify(after.B))
+    else assert(after.B.wheels! > B.wheels!)
     console.log("PASS 同一实例后台转前台，点击、插入、组合键、Shift 单击和滚动", results.map((r: {route: string}) => r.route))
 
     await pair.state("cover")

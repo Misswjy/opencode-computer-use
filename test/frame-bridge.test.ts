@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { FrameBridge, createJpegParser, parseJpegSize, type FrameSource, type JpegFrame } from "../src/frame-bridge"
+import { ffmpegPath } from "../src/helper"
 import type { ReceivedFrame } from "../src/stream-client"
 
 function buildJpeg(width: number, height: number): Buffer {
@@ -89,11 +90,11 @@ test("parseJpegSize and createJpegParser parse split and concatenated JPEGs", ()
   expect(parsed[1]).toEqual(second)
 })
 
-const hasFfmpeg = Boolean(Bun.which("ffmpeg"))
-const ffmpegTest = hasFfmpeg ? test : test.skip
+const ffmpeg = Bun.which(ffmpegPath())
+const ffmpegTest = ffmpeg ? test : test.skip
 
 function makeH264Frames() {
-  const output = execFileSync("ffmpeg", [
+  const output = execFileSync(ffmpeg!, [
     "-hide_banner", "-loglevel", "error",
     "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=0.5",
     "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-g", "5",

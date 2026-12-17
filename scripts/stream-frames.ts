@@ -16,7 +16,7 @@ const usage = `用法：bun run stream:frames <previewUrl|signalingUrl> [选项]
   --quality <2-31>        JPEG 质量，默认 5
   --out-dir <目录>        每张 JPEG 保存为 frame-000001.jpg
   --latest <路径>         每次输出覆盖写入最新 JPEG
-  --ffmpeg <路径>         指定 ffmpeg 可执行文件，默认取 FFMPEG_PATH 或 PATH 中的 ffmpeg
+  --ffmpeg <路径>         指定 ffmpeg 路径，默认依次查找 FFMPEG_PATH、Windows 插件 bin 目录和 PATH
   --token <token>         URL 未携带 token 时补充
   --timeout <毫秒>        WebRTC 连接超时，默认 8000
   --json                  以 JSON Lines 输出 ready/frame/summary
