@@ -2,7 +2,7 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。按应用授权，在后台启动应用、观察指定窗口并操作控件。
 
-**macOS Apple Silicon** 提供 12 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图，以及 3 个无音频 WebRTC 实时视频流工具。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 暂未发布。
+**macOS Apple Silicon** 提供 15 个工具：窗口观察和后台操作共 8 个，另有独立的主屏截图、3 个无音频 WebRTC 实时视频流工具，以及 3 个单次调用内闭环的实时 Agent Runtime 工具。点击、插入、按键和滚动支持显式前台模式。Windows 11 x64 暂未发布。
 
 ## 让 AI 帮你安装
 
@@ -37,7 +37,7 @@
 
 也可[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)，按[手动安装指南](./docs/macos.md)使用 Bun 锁定依赖。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
 
-设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，macOS 微信前台逐字输入由 Swift helper 执行。无音频 WebRTC 实时视频流的演进方案见[实时视频流方案](./docs/realtime-video-webrtc.md)。
+设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，macOS 微信前台逐字输入由 Swift helper 执行。无音频 WebRTC 实时视频流的演进方案见[实时视频流方案](./docs/realtime-video-webrtc.md)；单次工具调用内的实时观察—决策—操作—验证闭环见[实时 Agent Runtime 设计方案](./docs/realtime-agent-runtime.md)。
 
 ## 从仓库构建
 
@@ -112,12 +112,19 @@ bun install --frozen-lockfile
 | `desktop_stream_start` | 仅 macOS。二选一：`target` 或 `display:"primary"`；可选 `fps`（1–30，默认 15）、`maxWidth`/`maxHeight`（偶数，最大 1280×720）、`bitrateKbps`（默认 2500）、`adaptiveBitrate`（默认 false）。启动无音频的 H.264 实时视频流，返回 `streamId`、`signalingUrl`、`previewUrl`、`token`；窗口流还返回 `coordinateSpace`（`frame:"video-frame"`、帧 `width/height`、窗口图像网格 `windowImage` 与映射 `scale`）。立即返回，不创建快照。窗口流复用 `desktop` 授权，主屏流复用 `desktop_display` 授权。同一会话的新流会替换旧流，目标变化或会话结束时自动停止。 |
 | `desktop_stream_status` | 仅 macOS。可选 `streamId`。返回当前会话的视频流状态、连接状态、分辨率、当前码率、控制通道状态、实测吞吐（`throughput.sentFps`/`sentKbps`）与发送统计；流停止或失败后保留最后状态。 |
 | `desktop_stream_stop` | 仅 macOS。可选 `streamId`。停止指定流或当前会话全部活跃流，并释放采集进程、WebRTC 连接和本机信令端口。 |
+| `desktop_realtime_run` | 仅 macOS。必填 `target`、`goal`，`model` 为 `{ providerID, modelID }`（可省略并使用插件选项 `realtime.defaultModel`）；可选 `fps`（默认 2）、`maxSteps`（默认 30）、`timeoutMs`（默认 120000）。在单次工具调用内启动窗口流与进程内帧源，循环执行“取最新帧 → 模型输出 JSON 动作 → 校验白名单/边界 → 无截图 `window_state` 刷新 `snapshotId` → 后台执行 → 等待下一帧验证”。开始时一次性申请该窗口的 `desktop` 授权，后续动作不重复询问；像素动作使用 `video-frame` 坐标并复用现有坐标映射。返回 `runId`、`status`（`done`/`stopped`/`timeout`/`max_steps`/`failed`）、`steps`、`summary`、`lastFrameSeq`、`stopReason` 与动作日志。支持 `click`、`scroll`、`type`、`key`、`wait`、`done`，仅后台操作，非法动作会要求模型重试一次且不执行输入。 |
+| `desktop_realtime_status` | 仅 macOS。可选 `runId`；按运行返回阶段、步数、最近动作、帧序号、模型连接状态与停止原因，省略时列出当前会话的运行记录。 |
+| `desktop_realtime_stop` | 仅 macOS。可选 `runId`；停止指定运行或当前会话全部活跃实时运行，并释放视频流、ffmpeg 解码进程与模型请求。工具调用被取消、会话删除、插件卸载、超时、窗口变化、敏感应用和连续动作失败也会触发清理。 |
 
 点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`。省略 `mode` 即后台操作。控件令牌和坐标不能混用。拖拽尚未开放。
 
 实时视频流只包含视频轨（H.264 Constrained Baseline），**不创建音频轨，也不请求麦克风权限**。信令服务和预览页只监听 `127.0.0.1` 并使用每次启动随机生成的 token；在浏览器打开 `previewUrl` 即可查看画面与连接指标。视频流不会生成 `snapshotId`，输入仍须通过 `window_state` 获取最新快照。窗口流连接后，画面核对使用最新视频帧；`window_state` 不带截图即可刷新 `snapshotId`，`click`/`scroll` 传 `coordinateSpace:"video-frame"` 和最新帧内的 `x,y`，插件按 `coordinateSpace` 元数据换算到窗口图像网格，因此有视频流时不再需要窗口截图。流与 `sessionID` 绑定；运行中会定期复核窗口身份，目标关闭、更换或应用变为敏感应用时停止。主屏流会持续读取整个主屏，可能包含其他应用，不能用于窗口输入。
 
 WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`、`frame`（帧序号、关键帧标记、时间戳、字节数）等 JSON 事件；客户端可发送 `request_keyframe`、`set_bitrate`（`bitrateKbps`，手动设置后关闭自动码率）、`ping`、`get_stats`。`adaptiveBitrate: true` 时按 WebRTC 带宽估计在 300 kbps 到初始码率之间自动调整。
+
+**实时 Agent Runtime（仅 macOS）** 使用 `desktop_realtime_run` 把“观察最新 JPEG 帧 → 模型输出单个 JSON 动作 → 校验并执行后台输入 → 等待下一帧”放在同一次工具调用内。它复用窗口流、`StreamClient`、`FrameBridge`、`coordinateSpace` 与现有 Driver 快照机制，不经过外部 `stream:frames` 进程，也不新增隐式键鼠通道。模型仅能输出 `click`、`scroll`、`type`、`key`、`wait`、`done` 之一，字段严格校验；每步在动作前用不带截图的 `window_state` 刷新 `snapshotId` 和控件令牌，坐标按 `video-frame` 映射。授权在开始时一次性申请并绑定本次 `sessionID`、`target` 与 `runId`；运行期间保持后台蓝光提示，停止时统一关闭帧源、ffmpeg、窗口流与模型请求。
+
+第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序从插件选项与环境变量读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`，以及 `OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`、`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。实时循环遇到 `target_focus_unconfirmed`、`target_changed`、`window_not_visible`、敏感应用、流/解码失败、模型错误、连续两次动作失败或非法动作重试仍失败时立即停止并如实返回；第一版仅支持后台操作。
 
 `src/stream-client.ts` 提供可复用的 WebRTC 订阅客户端（H.264 RTP 重组为 Annex B 访问单元、控制通道 API、帧事件与状态）；仓库附带本机 CLI：
 
@@ -204,9 +211,9 @@ bun run test:background
 - Windows 可另运行 `bun run test:electron "C:\path\to\electron.exe"`。传入独立的 Electron x64 运行时（已验证 45.7.0），脚本使用临时用户目录，创建两个重叠窗口，检查遮挡下的截图、焦点、输入事件和实际滚动位置。
 - macOS 可运行 `bun run test:electron "/path/to/Electron.app/Contents/MacOS/Electron"`，使用独立的 Electron 45.7.0 arm64 运行时。两个窗口分开放置，核对 AX、截图、网页事件、列表滚动和焦点。
 
-`bun test` 会运行流协议解析、WebRTC loopback、权限和生命周期单元测试，不会启动真实窗口；真实屏幕采集需要本机屏幕录制权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
+`bun test` 会运行流协议解析、WebRTC loopback、权限和生命周期单元测试，以及实时 Agent Runtime 的假模型闭环、非法动作重试、停止/超时清理、坐标映射与无截图断言；不会启动真实窗口；真实屏幕采集需要本机屏幕录制权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
-`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制红蓝光和文字提示。构建产物位于 `bin/`。
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。`src/realtime/` 承载实时 Agent Runtime：`frames.ts` 进程内最新帧源、`model.ts` 模型适配器、`actions.ts` 动作解析与白名单、`loop.ts` 运行循环与 RunStore、`types.ts` 共享类型。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制红蓝光和文字提示。构建产物位于 `bin/`。
 
 历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [桌面提示设计](./docs/activity-glow.md)
 

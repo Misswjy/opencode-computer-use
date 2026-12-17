@@ -1,0 +1,201 @@
+import type { JpegFrame } from "../frame-bridge"
+
+export type RealtimeTarget = { appId: string; pid: number; windowId: string }
+export type RealtimeModelRef = { providerID: string; modelID: string }
+
+export type RealtimeAction =
+  | { thought?: string; action: "click"; x: number; y: number }
+  | {
+      thought?: string
+      action: "scroll"
+      x: number
+      y: number
+      direction: "up" | "down" | "left" | "right"
+      by: "line" | "page"
+    }
+  | { thought?: string; action: "type"; text: string; elementToken?: string }
+  | { thought?: string; action: "key"; combo: string; elementToken?: string }
+  | { thought?: string; action: "wait"; ms: number }
+  | { thought?: string; action: "done"; summary: string }
+
+export type RealtimeActionResult = "confirmed" | "unverifiable" | "refused" | "error"
+
+export type RealtimeActionLogEntry = {
+  step: number
+  action: string
+  result: RealtimeActionResult
+  x?: number
+  y?: number
+  direction?: string
+  by?: string
+  text?: string
+  combo?: string
+  elementToken?: string
+  ms?: number
+  code?: string
+  reason?: string
+  route?: string
+  verifiedFrameSeq?: number
+}
+
+export type RealtimeControlSummary = {
+  elementToken?: string
+  role?: string
+  label?: string
+  value?: string
+  enabled?: boolean
+  actions?: string[]
+  depth?: number
+}
+
+export type RealtimeObservation = {
+  snapshotId: string
+  controls: RealtimeControlSummary[]
+  truncated?: boolean
+}
+
+export type ModelDecisionInput = {
+  goal: string
+  step: number
+  maxSteps: number
+  remainingMs: number
+  target: RealtimeTarget
+  appName?: string
+  frame: {
+    data: Buffer
+    width: number
+    height: number
+    seq: number
+    capturedAt: string
+    mime: "image/jpeg"
+  }
+  recentActions: RealtimeActionLogEntry[]
+  controls: RealtimeControlSummary[]
+  feedback?: string
+}
+
+/** 模型适配器只返回动作 JSON（字符串或已解析对象），由 actions.ts 统一校验。 */
+export interface ModelAdapter {
+  decide(input: ModelDecisionInput, signal: AbortSignal): Promise<unknown>
+}
+
+export interface RealtimeFrameSource {
+  latest(): JpegFrame | undefined
+  waitForNext(afterSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<JpegFrame>
+  close(): Promise<void>
+}
+
+export type RealtimeFrameSourceInput = {
+  previewUrl?: string
+  signalingUrl?: string
+  token?: string
+  fps: number
+  maxWidth?: number
+  connectTimeoutMs?: number
+  signal?: AbortSignal
+}
+
+export type RealtimeFrameSourceFactory = (
+  input: RealtimeFrameSourceInput,
+) => Promise<RealtimeFrameSource>
+
+export type RealtimeActResult = {
+  result: RealtimeActionResult
+  code?: string
+  reason?: string
+  route?: string
+  effect?: string
+}
+
+export type RealtimeWindowSession = {
+  readonly appName?: string
+  readonly stream: {
+    streamId: string
+    previewUrl: string
+    signalingUrl: string
+    token: string
+    width?: number
+    height?: number
+    coordinateSpace?: unknown
+  }
+  observe(signal: AbortSignal): Promise<RealtimeObservation>
+  act(
+    action: Exclude<RealtimeAction, { action: "done" | "wait" }>,
+    snapshotId: string,
+    frameSize: { width: number; height: number },
+    signal: AbortSignal,
+  ): Promise<RealtimeActResult>
+  verify(signal: AbortSignal): Promise<void>
+  close(): Promise<void>
+}
+
+export type RealtimeStartCall = {
+  sessionID: string
+  agent?: string
+  messageID: string
+  id: string
+  signal: AbortSignal
+}
+
+export type RealtimeRunInput = {
+  target: RealtimeTarget
+  goal: string
+  model?: RealtimeModelRef
+  fps?: number
+  maxSteps?: number
+  timeoutMs?: number
+  stopOn?: "done" | "timeout" | "maxSteps"
+}
+
+export type RealtimeRunStatus = "done" | "stopped" | "timeout" | "max_steps" | "failed"
+
+export type RealtimeRunResult = {
+  runId: string
+  status: RealtimeRunStatus
+  steps: number
+  summary: string
+  lastFrameSeq: number
+  stopReason: string
+  actions: RealtimeActionLogEntry[]
+  error?: { code: string; reason: string }
+}
+
+export type RealtimeStatusRecord = {
+  runId: string
+  phase: "running" | "finished"
+  status?: RealtimeRunStatus
+  steps: number
+  target: RealtimeTarget
+  lastAction?: RealtimeActionLogEntry
+  lastFrameSeq: number
+  modelConnected: boolean
+  stopReason?: string
+  startedAt: string
+  updatedAt: string
+  finishedAt?: string
+  error?: { code: string; reason: string }
+}
+
+export type RealtimeProviderOptions = {
+  baseUrl?: string
+  apiKey?: string
+  apiKeyEnv?: string
+  headers?: Record<string, string>
+  jsonMode?: boolean
+  timeoutMs?: number
+  maxTokens?: number
+  temperature?: number
+  extraBody?: Record<string, unknown>
+}
+
+export type RealtimeOptions = RealtimeProviderOptions & {
+  defaultModel?: RealtimeModelRef
+  providers?: Record<string, RealtimeProviderOptions>
+  env?: Record<string, string | undefined>
+  modelAdapter?: ModelAdapter
+  modelAdapterFactory?: (model: RealtimeModelRef) => ModelAdapter
+  frameSourceFactory?: RealtimeFrameSourceFactory
+  firstFrameTimeoutMs?: number
+  verificationFrameTimeoutMs?: number
+  maxConsecutiveFailures?: number
+}

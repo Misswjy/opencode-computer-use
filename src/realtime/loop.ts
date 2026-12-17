@@ -1,0 +1,468 @@
+import { randomUUID } from "node:crypto"
+import type { JpegFrame } from "../frame-bridge"
+import { DesktopError } from "../errors"
+import { actionLogEntry, InvalidRealtimeAction, parseRealtimeAction, trimControls } from "./actions"
+import { createRealtimeFrameSource } from "./frames"
+import { resolveModelAdapter } from "./model"
+import type {
+  ModelAdapter,
+  RealtimeAction,
+  RealtimeActionResult,
+  RealtimeActionLogEntry,
+  RealtimeFrameSource,
+  RealtimeFrameSourceFactory,
+  RealtimeModelRef,
+  RealtimeOptions,
+  RealtimeRunInput,
+  RealtimeRunResult,
+  RealtimeRunStatus,
+  RealtimeStartCall,
+  RealtimeStatusRecord,
+  RealtimeTarget,
+  RealtimeWindowSession,
+} from "./types"
+
+type StopKind = "cancelled" | "stopped" | "timeout"
+
+type RunEntry = {
+  sessionID: string
+  target: RealtimeTarget
+  record: RealtimeStatusRecord
+  finished: boolean
+  stop: (kind: StopKind, message?: string) => void
+  done: Promise<RealtimeRunResult>
+  resolveDone: (result: RealtimeRunResult) => void
+}
+
+export class RealtimeRunStore {
+  private readonly runs = new Map<string, RunEntry>()
+
+  add(entry: RunEntry) {
+    this.runs.set(entry.record.runId, entry)
+  }
+
+  get(sessionID: string, runId: string): RealtimeStatusRecord {
+    const entry = this.runs.get(runId)
+    if (!entry || entry.sessionID !== sessionID)
+      throw new DesktopError("run_not_found", "找不到该实时运行，可能已结束或不属于当前会话。")
+    return { ...entry.record }
+  }
+
+  list(sessionID: string): RealtimeStatusRecord[] {
+    return [...this.runs.values()]
+      .filter(entry => entry.sessionID === sessionID)
+      .map(entry => ({ ...entry.record }))
+  }
+
+  active(sessionID: string) {
+    return [...this.runs.values()].filter(entry => entry.sessionID === sessionID && !entry.finished)
+  }
+
+  activeById(sessionID: string, runId: string) {
+    const entry = this.runs.get(runId)
+    if (!entry || entry.sessionID !== sessionID) return []
+    return entry.finished ? [] : [entry]
+  }
+
+  allActive() {
+    return [...this.runs.values()].filter(entry => !entry.finished)
+  }
+
+  prune(sessionID: string) {
+    const records = [...this.runs.values()].filter(entry => entry.sessionID === sessionID)
+    if (records.length <= 20) return
+    const removable = records.filter(entry => entry.finished).slice(0, records.length - 20)
+    for (const entry of removable) this.runs.delete(entry.record.runId)
+  }
+}
+
+export type RealtimeRuntimeDependencies = {
+  bridge: (
+    call: RealtimeStartCall,
+    target: RealtimeTarget,
+    runId: string,
+    signal: AbortSignal,
+  ) => Promise<RealtimeWindowSession>
+  options?: RealtimeOptions
+  store?: RealtimeRunStore
+}
+
+function nowIso() {
+  return new Date().toISOString()
+}
+
+function parseErrorCode(error: unknown) {
+  if (error instanceof DesktopError) return { code: error.code, reason: error.message }
+  if (error instanceof Error) return { code: "realtime_error", reason: error.message }
+  return { code: "realtime_error", reason: String(error) }
+}
+
+/** 单次工具调用内的实时观察—决策—操作—验证循环与运行状态管理。 */
+export class RealtimeRuntime {
+  readonly store: RealtimeRunStore
+  private readonly options: RealtimeOptions
+
+  constructor(private readonly deps: RealtimeRuntimeDependencies) {
+    this.options = deps.options ?? {}
+    this.store = deps.store ?? new RealtimeRunStore()
+  }
+
+  status(sessionID: string, runId?: string) {
+    if (runId) return { run: this.store.get(sessionID, runId) }
+    return { runs: this.store.list(sessionID) }
+  }
+
+  async stop(sessionID: string, runId?: string) {
+    let entries: RunEntry[]
+    if (runId) {
+      this.store.get(sessionID, runId)
+      entries = this.store.activeById(sessionID, runId)
+    } else {
+      entries = this.store.active(sessionID)
+    }
+    for (const entry of entries) entry.stop("stopped", "收到 realtime_stop 停止请求。")
+    const results = await Promise.all(entries.map(entry => entry.done))
+    return {
+      stopped: entries.map(entry => entry.record.runId),
+      runs: results,
+    }
+  }
+
+  async stopSession(sessionID: string) {
+    const entries = this.store.active(sessionID)
+    for (const entry of entries) entry.stop("stopped", "会话已结束或已删除。")
+    await Promise.all(entries.map(entry => entry.done))
+  }
+
+  async dispose() {
+    const entries = this.store.allActive()
+    for (const entry of entries) entry.stop("stopped", "插件已卸载。")
+    await Promise.all(entries.map(entry => entry.done))
+  }
+
+  async run(call: RealtimeStartCall, input: RealtimeRunInput): Promise<RealtimeRunResult> {
+    const runId = `run-${randomUUID()}`
+    const startedAtMs = Date.now()
+    const startedAt = nowIso()
+    const timeoutMs = input.timeoutMs ?? 120_000
+    const maxSteps = input.maxSteps ?? 30
+    const fps = input.fps ?? 2
+    const maxConsecutiveFailures = this.options.maxConsecutiveFailures ?? 2
+    const verificationTimeoutMs = this.options.verificationFrameTimeoutMs ?? 2000
+    const firstFrameTimeoutMs = this.options.firstFrameTimeoutMs ?? 15_000
+    const controller = new AbortController()
+    let stopKind: StopKind | undefined
+    const actions: RealtimeActionLogEntry[] = []
+    let steps = 0
+    let lastFrameSeq = 0
+    let summary = ""
+    let errorInfo: { code: string; reason: string } | undefined
+
+    const record: RealtimeStatusRecord = {
+      runId,
+      phase: "running",
+      steps: 0,
+      target: input.target,
+      lastFrameSeq: 0,
+      modelConnected: false,
+      startedAt,
+      updatedAt: startedAt,
+    }
+
+    let resolveDone!: (result: RealtimeRunResult) => void
+    const done = new Promise<RealtimeRunResult>(resolve => { resolveDone = resolve })
+    const requestStop = (kind: StopKind, message?: string) => {
+      if (controller.signal.aborted) return
+      stopKind = kind
+      controller.abort(new DesktopError(kind, message ?? kind))
+    }
+    const entry: RunEntry = {
+      sessionID: call.sessionID,
+      target: input.target,
+      record,
+      finished: false,
+      stop: (kind, message) => requestStop(kind, message),
+      done,
+      resolveDone: result => resolveDone(result),
+    }
+    this.store.add(entry)
+
+    const touch = () => { record.updatedAt = nowIso() }
+    const setRecord = (patch: Partial<RealtimeStatusRecord>) => {
+      Object.assign(record, patch)
+      touch()
+    }
+
+    const onCancel = () => requestStop("cancelled", "实时操作已取消。")
+    if (call.signal.aborted) onCancel()
+    else call.signal.addEventListener("abort", onCancel, { once: true })
+    const timeoutTimer = setTimeout(() => requestStop("timeout", "实时运行超时。"), Math.max(1, timeoutMs))
+
+    const buildResult = (
+      status: RealtimeRunStatus,
+      stopReason: string,
+      finalSummary = summary,
+    ): RealtimeRunResult => ({
+      runId,
+      status,
+      steps,
+      summary: finalSummary,
+      lastFrameSeq,
+      stopReason,
+      actions: actions.map(action => ({ ...action })),
+      ...(errorInfo && { error: { ...errorInfo } }),
+    })
+
+    let result: RealtimeRunResult
+    let session: RealtimeWindowSession | undefined
+    let frames: RealtimeFrameSource | undefined
+    try {
+      let finalStatus: RealtimeRunStatus = "failed"
+      let finalReason = "failed"
+
+      try {
+        const model: RealtimeModelRef | undefined = input.model ?? this.options.defaultModel
+        if (!model)
+          throw new DesktopError("invalid_arguments", "需要提供 model，或配置 realtime.defaultModel。")
+        const adapter: ModelAdapter = resolveModelAdapter(model, this.options)
+
+        session = await this.deps.bridge(call, input.target, runId, controller.signal)
+        const frameFactory: RealtimeFrameSourceFactory =
+          this.options.frameSourceFactory ?? createRealtimeFrameSource
+        frames = await frameFactory({
+          previewUrl: session.stream.previewUrl,
+          signalingUrl: session.stream.signalingUrl,
+          token: session.stream.token,
+          fps,
+          signal: controller.signal,
+        })
+
+        let currentFrame!: JpegFrame
+        try {
+          currentFrame = await frames.waitForNext(0, firstFrameTimeoutMs, controller.signal)
+        } catch (error) {
+          if (controller.signal.aborted) throw error
+          if (error instanceof DesktopError && error.code === "frame_timeout")
+            throw new DesktopError("stream_failed", "等待首帧超时，实时视频流未产生可用画面。")
+          throw error
+        }
+        lastFrameSeq = currentFrame.seq
+        setRecord({ lastFrameSeq })
+
+        let consecutiveFailures = 0
+        for (;;) {
+          if (controller.signal.aborted) throw new DesktopError(stopKind ?? "cancelled", "实时运行已停止。")
+          if (steps >= maxSteps) {
+            finalStatus = "max_steps"
+            finalReason = "maxSteps"
+            break
+          }
+          const latest = frames.latest() ?? currentFrame
+          if (latest.seq > currentFrame.seq) currentFrame = latest
+          lastFrameSeq = Math.max(lastFrameSeq, currentFrame.seq)
+          setRecord({ lastFrameSeq, steps })
+
+          const observation = await session.observe(controller.signal)
+          let action: RealtimeAction | undefined
+          let feedback: string | undefined
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const decisionInput = {
+              goal: input.goal,
+              step: steps,
+              maxSteps,
+              remainingMs: Math.max(0, startedAtMs + timeoutMs - Date.now()),
+              target: input.target,
+              ...(session.appName && { appName: session.appName }),
+              frame: {
+                data: currentFrame.data,
+                width: currentFrame.width,
+                height: currentFrame.height,
+                seq: currentFrame.seq,
+                capturedAt: currentFrame.capturedAt,
+                mime: "image/jpeg" as const,
+              },
+              recentActions: actions.slice(-8).map(item => ({ ...item })),
+              controls: trimControls(observation.controls),
+              ...(feedback && { feedback }),
+            }
+            let raw: unknown
+            try {
+              raw = await adapter.decide(decisionInput, controller.signal)
+              setRecord({ modelConnected: true })
+            } catch (error) {
+              if (controller.signal.aborted) throw error
+              setRecord({ modelConnected: false })
+              throw error instanceof DesktopError
+                ? error
+                : new DesktopError("model_error", `实时模型决策失败：${error instanceof Error ? error.message : String(error)}`)
+            }
+            try {
+              action = parseRealtimeAction(raw, { width: currentFrame.width, height: currentFrame.height })
+              break
+            } catch (error) {
+              if (!(error instanceof InvalidRealtimeAction)) throw error
+              if (attempt === 0) {
+                feedback = `上一次输出非法：${error.message}。请只输出一个符合规则且不含未知字段的 JSON 对象。`
+                continue
+              }
+              finalStatus = "failed"
+              finalReason = "invalid_action"
+              errorInfo = { code: "invalid_action", reason: error.message }
+              summary = error.message
+            }
+          }
+          if (!action) break
+
+          if (action.action === "done") {
+            finalStatus = "done"
+            finalReason = "done"
+            summary = action.summary
+            break
+          }
+
+          if (action.action === "wait") {
+            steps++
+            const before = currentFrame.seq
+            try {
+              const next = await frames.waitForNext(before, action.ms, controller.signal)
+              currentFrame = next
+              lastFrameSeq = Math.max(lastFrameSeq, next.seq)
+            } catch (error) {
+              if (controller.signal.aborted) throw error
+              if (!(error instanceof DesktopError && error.code === "frame_timeout")) throw error
+              const fallback = frames.latest()
+              if (fallback) {
+                currentFrame = fallback
+                lastFrameSeq = Math.max(lastFrameSeq, fallback.seq)
+              }
+            }
+            const log = actionLogEntry(action, steps, { result: "confirmed" })
+            actions.push(log)
+            setRecord({ steps, lastFrameSeq, lastAction: { ...log } })
+            consecutiveFailures = 0
+            if (steps >= maxSteps) {
+              finalStatus = "max_steps"
+              finalReason = "maxSteps"
+              break
+            }
+            continue
+          }
+
+          const stepNumber = steps + 1
+          let actResult: { result: RealtimeActionResult; code?: string; reason?: string; route?: string }
+          try {
+            actResult = await session.act(
+              action,
+              observation.snapshotId,
+              { width: currentFrame.width, height: currentFrame.height },
+              controller.signal,
+            )
+          } catch (error) {
+            if (controller.signal.aborted ||
+                (error instanceof DesktopError && error.code === "cancelled")) throw error
+            const details = parseErrorCode(error)
+            actResult = {
+              result: ["driver_error", "helper_failed", "model_error"].includes(details.code) ? "error" : "refused",
+              code: details.code,
+              reason: details.reason,
+            }
+          }
+          const log = actionLogEntry(action, stepNumber, actResult)
+          actions.push(log)
+          steps = stepNumber
+          setRecord({ steps, lastAction: { ...log } })
+          if (actResult.result === "refused" || actResult.result === "error") consecutiveFailures++
+          else consecutiveFailures = 0
+
+          // 轻量验证：等待执行后的下一帧；短暂超时回退到最新帧，由下一次模型决策判断效果。
+          let verifiedSeq = currentFrame.seq
+          try {
+            const next = await frames.waitForNext(currentFrame.seq, verificationTimeoutMs, controller.signal)
+            currentFrame = next
+            verifiedSeq = next.seq
+          } catch (error) {
+            if (controller.signal.aborted) throw error
+            if (error instanceof DesktopError && error.code === "frame_timeout") {
+              const fallback = frames.latest()
+              if (fallback) {
+                currentFrame = fallback
+                verifiedSeq = fallback.seq
+              }
+            } else {
+              throw error
+            }
+          }
+          log.verifiedFrameSeq = verifiedSeq
+          lastFrameSeq = Math.max(lastFrameSeq, verifiedSeq)
+          setRecord({ lastFrameSeq })
+
+          if (consecutiveFailures >= maxConsecutiveFailures) {
+            finalStatus = "failed"
+            finalReason = "consecutive_failures"
+            errorInfo = {
+              code: "consecutive_failures",
+              reason: `连续 ${consecutiveFailures} 次动作失败，已停止实时运行。`,
+            }
+            summary = errorInfo.reason
+            break
+          }
+          if (steps >= maxSteps) {
+            finalStatus = "max_steps"
+            finalReason = "maxSteps"
+            break
+          }
+        }
+      } catch (error) {
+        if (controller.signal.aborted) {
+          finalStatus = stopKind === "timeout" ? "timeout" : "stopped"
+          finalReason = stopKind === "timeout" ? "timeout" : stopKind === "stopped" ? "stopped" : "cancelled"
+        } else if (error instanceof DesktopError) {
+          finalStatus = "failed"
+          finalReason = error.code
+          errorInfo = { code: error.code, reason: error.message }
+          summary = error.message
+        } else {
+          // 权限拒绝等非 DesktopError 保持原样抛给调用方，不被吞成模型错误。
+          throw error
+        }
+      }
+
+      result = buildResult(finalStatus, finalReason)
+    } catch (error) {
+      result = buildResult("failed", "error", "")
+      result.error = parseErrorCode(error)
+      record.phase = "finished"
+      record.status = "failed"
+      record.stopReason = "error"
+      record.error = result.error
+      record.finishedAt = nowIso()
+      touch()
+      entry.finished = true
+      entry.resolveDone(result)
+      this.store.prune(call.sessionID)
+      clearTimeout(timeoutTimer)
+      call.signal.removeEventListener("abort", onCancel)
+      await frames?.close().catch(() => {})
+      await session?.close().catch(() => {})
+      throw error
+    } finally {
+      clearTimeout(timeoutTimer)
+      call.signal.removeEventListener("abort", onCancel)
+      await frames?.close().catch(() => {})
+      await session?.close().catch(() => {})
+    }
+
+    record.phase = "finished"
+    record.status = result.status
+    record.stopReason = result.stopReason
+    record.steps = result.steps
+    record.lastFrameSeq = result.lastFrameSeq
+    if (result.error) record.error = result.error
+    record.finishedAt = nowIso()
+    touch()
+    entry.finished = true
+    entry.resolveDone(result)
+    this.store.prune(call.sessionID)
+    return result
+  }
+}

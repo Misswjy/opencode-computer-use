@@ -54,7 +54,18 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 - **生命周期与停止**：同一会话再次 `stream_start` 会替换旧流；流停止、失败、目标更换、应用变为敏感应用或会话结束时自动清理采集进程和本地端口。**当前插件监听 `session.idle`，助手一轮回复结束时会调用 `endSession` 停止视频流，因此视频流只在一轮对话内保持；需要跨多轮持续推流时必须先调整插件清理策略，不能只靠等待或反复检查 `stream_status`。** 任务结束或用户要求停止时，停止后台接收端并调用 `stream_stop({ streamId? })` 或 `stream_stop({})`。
 - 可传 `adaptiveBitrate:true` 开启自动码率；对端建立 WebRTC 后可通过 `control` DataChannel 发送 `request_keyframe`、`set_bitrate`、`ping`、`get_stats`，服务端推送 `ready` 与 `frame` 元数据事件。控制通道不替代桌面输入授权，也不执行键鼠动作。主屏流可能包含其他应用；目标窗口不可见、身份变化或应用为敏感应用时会停止流。不要循环轮询 `stream_status` 等待画面，也不要绕过停止或权限提示。
 
-## 5. 微信等自绘应用的专项流程
+## 5. 实时 Agent Runtime（仅 macOS）
+
+需要模型在**单次工具调用内**持续“看帧 → 决策 → 操作 → 验证”时使用 `realtime_run`，而不是让外层对话在每步后再发起工具调用。
+
+- `realtime_run({ target, goal, model: { providerID, modelID }, fps?, maxSteps?, timeoutMs? })`：复用 `desktop` 应用授权，开始时一次性申请并绑定当前会话、目标窗口与 `runId`；运行过程中不再逐步弹权限询问。仅支持单窗口后台操作，默认 2 fps、30 步、120 秒。
+- 模型只能输出一个严格 JSON 动作：`click`（`x,y`，视频帧像素）、`scroll`（`x,y,direction,by`）、`type`（`text, elementToken?`）、`key`（`combo, elementToken?`）、`wait`（`ms`，最多 2000）或 `done`（`summary`）。不允许未知字段、Markdown 或越界坐标；非法输出会被拒绝并让模型重试一次，不执行输入。
+- 每步动作前由 Runtime 自动调用**不带截图**的 `window_state` 刷新 `snapshotId` 与控件令牌，像素动作传 `coordinateSpace:"video-frame"` 并由现有 Driver 映射到窗口图像网格。模型上下文只包含最新一帧、最近动作摘要与裁剪后的控件树，不会堆叠全部历史帧。
+- 仅当用户明确要求自动完成目标任务时才调用；不要把发送消息、提交表单等不可逆操作写进 `goal`，除非用户明确要求发送。遇到敏感应用、窗口变化、连续失败、超时或非法动作重试失败会停止并返回 `failed`，不要自动重启或改用隐式键鼠。
+- `realtime_status({ runId? })` 查看阶段、步数、最近动作、帧序号与停止原因；`realtime_stop({ runId? })` 立即停止指定运行或当前会话全部活跃运行，释放窗口流、ffmpeg 帧解码与模型请求。工具调用取消、会话结束或插件卸载也会清理资源。
+- 第一版模型适配为 OpenAI 兼容图像输入接口，凭证来自环境变量/插件选项（如 `OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY` 或 provider 环境变量），不要自行读取或打印密钥。
+
+## 6. 微信等自绘应用的专项流程
 
 macOS 微信使用 `com.tencent.xinWeChat`。优先用编辑控件；仅微信未暴露编辑控件时可用下列 `AXWindow` 逐字输入方式。其他应用缺少可用控件时，说明卡在哪一步，请用户协助定位或输入。
 

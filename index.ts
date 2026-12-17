@@ -2,12 +2,19 @@ import { Plugin } from "@opencode/plugin"
 import { Activity } from "./src/activity"
 import { createDesktop } from "./src/desktop"
 import { loadDriver } from "./src/driver"
+import type { RealtimeOptions } from "./src/realtime/types"
 
 export default Plugin.define({
   id: "computer-use",
   async setup(ctx) {
     const activity = process.platform === "darwin" ? new Activity() : undefined
-    const desktop = createDesktop(ctx.permission, await loadDriver(), undefined, [], activity)
+    const rawOptions = ctx.options && typeof ctx.options === "object" ? ctx.options : {}
+    const realtime = (
+      rawOptions.realtime && typeof rawOptions.realtime === "object" ? rawOptions.realtime :
+      ["defaultModel", "providers", "baseUrl", "apiKey", "apiKeyEnv", "jsonMode", "timeoutMs"].some(key => key in rawOptions)
+        ? rawOptions : undefined
+    ) as RealtimeOptions | undefined
+    const desktop = createDesktop(ctx.permission, await loadDriver(), undefined, [], activity, undefined, realtime)
     await ctx.tool.transform(desktop.register).catch(async error => {
       await desktop.dispose()
       throw error

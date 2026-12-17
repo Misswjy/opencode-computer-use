@@ -61,7 +61,7 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
 
 打开计算器，在 OpenCode 交互会话中提出：“请只列出计算器的窗口，读取一个窗口的控件并附上该窗口截图。”核对授权中的应用和返回的窗口。再试：“请在后台用计算器算 123 + 456，读回结果并附上窗口截图。”结果应为 `579`。非交互式 `opencode run` 默认会自动拒绝需要询问的请求。
 
-在 Code Mode 中用 `tools.desktop.windows({app:"com.apple.calculator"})` 选取 `target`，再用 `tools.desktop.window_state({target, includeScreenshot:true})` 获取控件和窗口截图。共 12 个工具：
+在 Code Mode 中用 `tools.desktop.windows({app:"com.apple.calculator"})` 选取 `target`，再用 `tools.desktop.window_state({target, includeScreenshot:true})` 获取控件和窗口截图。共 15 个工具：
 
 | 用途 | 工具与限制 |
 |---|---|
@@ -69,6 +69,9 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
 | 指定窗口输入 | `click` 左键单击、`type` 插入、`set_value` 整值替换、`key` 按键、`scroll` 单单位滚动。传回原始 `target` 和最新 `snapshotId`，优先用 `elementToken`。macOS 的 `key` 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）；Windows 必须提供控件令牌。坐标仅限点击、滚动，使用这次窗口截图内的像素。原生单行文本框不支持整值替换。 |
 | 主屏观察 | `screenshot({mode:"foreground", display:"primary"})` 仅返回主屏图，不能作为输入快照。 |
 | 实时视频流 | `stream_start({target})` 或 `stream_start({display:"primary"})` 启动无音频 H.264 WebRTC 流并返回 `previewUrl`；可选 `adaptiveBitrate` 开启自动码率。连接后附带 `control` DataChannel，可请求关键帧、设置码率或查询统计。窗口流返回 `coordinateSpace` 映射，连接后可用最新视频帧坐标配 `coordinateSpace:"video-frame"` 操作，并用无截图 `window_state` 刷新 `snapshotId`。`stream_status` 查看状态、控制通道与吞吐；`stream_stop` 停止并释放资源。同一会话新流替换旧流，目标变化、会话结束或插件卸载时自动停止。 |
+| 实时 Agent Runtime | `realtime_run({target, goal, model})` 在单次调用内持续看帧、由视觉模型输出 JSON 动作并后台执行，支持 `click`、`scroll`、`type`、`key`、`wait`、`done`。开始时一次性申请 `desktop` 授权，之后每步无截图刷新快照，像素坐标走 `video-frame` 映射；默认 2 fps、30 步、120 秒。仅 macOS、仅后台、单窗口；模型输出非法或越界时拒绝并重试一次，连续失败、窗口变化、敏感应用、超时或取消立即停止。`realtime_status` 查看运行状态，`realtime_stop` 停止并清理流、ffmpeg 与模型请求。 |
+
+实时 Agent Runtime 的模型凭证不落盘、不写入日志，通过环境变量或插件选项复用：`OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY`，或 `<PROVIDER_ID>_BASE_URL`、`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY`）。插件选项可配置 `realtime.defaultModel` 与 `realtime.providers`。第一版仅支持兼容 OpenAI Chat Completions 的图像输入接口，且仅后台操作。
 
 输入默认在后台执行。每步后重新观察，效果未知或取消时先回读，避免重复输入。需前台接管时，先征得用户同意，仅对 `click`、`type`、`key`、`scroll` 显式传 `mode:"foreground"`；插件会在独立的 `desktop_foreground` 授权后置前目标窗口并重新核对焦点，失败则返回 `target_focus_unconfirmed` 并停止。前台像素单击可传 `modifiers:["shift"]`。前台文本限 16 个 UTF-16 单元且不含回车、换行或 Tab。拖拽未开放。遇到 `target_focus_unconfirmed` 时立即停止输入并请用户点击目标窗口，不要连续截图或自动重试；弹窗或搜索结果可能是同一应用的另一个窗口，需要重新列出窗口并单独观察。
 

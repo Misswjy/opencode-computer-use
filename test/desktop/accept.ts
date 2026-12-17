@@ -218,7 +218,7 @@ try {
   await checkBackground()
   if (release) {
     const catalog = `return search({namespace:"desktop", limit:30}).items.map(item => item.path).sort()`
-    const expected = ["click", "key", "launch", "screenshot", "scroll", "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows"]
+    const expected = ["click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll", "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows"]
       .map(name => `tools.desktop.${name}`)
     assert.deepEqual(JSON.parse(await run(catalog)), expected)
     // Non-interactive `opencode run` rejects ask requests and prints their exact resources.

@@ -202,6 +202,8 @@ P0 已按以下范围落地：`helper/Stream.swift`（ScreenCaptureKit + VideoTo
 - 对接具体实时模型提供商（把帧事件转成各家 API/解码器所需的图像或视频输入）以及经授权回传桌面输入动作（需要新的授权策略和坐标/快照映射，不在本轮引入隐式键鼠通道）。
 - 视需要增加 VP8／VP9／AV1 编码选项。
 
+> 后续进展：上述消费端闭环已由[实时 Agent Runtime 设计方案](./realtime-agent-runtime.md) 落地为 `desktop_realtime_run` / `realtime_status` / `realtime_stop`；第一版使用 OpenAI 兼容图像输入接口与后台白名单动作，仍未增加隐式键鼠通道或主屏自动操作。
+
 ### P2：Windows 与远程接入
 
 - Windows 11 使用 WGC + Media Foundation／OpenH264 接入同一 WebRTC 层。

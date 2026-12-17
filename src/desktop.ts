@@ -5,6 +5,15 @@ import type { Activity } from "./activity"
 import { windowImageSize, type DesktopDriver } from "./driver"
 import { checkCancelled, DesktopError } from "./errors"
 import { helper, isSensitive, type App, type Identity } from "./helper"
+import { toInputAction } from "./realtime/actions"
+import { RealtimeRuntime } from "./realtime/loop"
+import type {
+  RealtimeActResult,
+  RealtimeControlSummary,
+  RealtimeOptions,
+  RealtimeStartCall,
+  RealtimeWindowSession,
+} from "./realtime/types"
 import { StreamManager } from "./stream"
 
 const pid = z.int().positive().max(0x7fffffff)
@@ -79,6 +88,53 @@ const streamStartInput = z.strictObject({
 const streamIdInput = z.strictObject({
   streamId: name.optional().describe("desktop_stream_start 返回的 streamId；省略时操作当前会话的全部视频流。"),
 })
+const realtimeModelInput = z.strictObject({
+  providerID: name,
+  modelID: name,
+})
+const realtimeRunInput = z.strictObject({
+  target: targetInput,
+  goal: z.string().trim().min(1).max(4000).describe("用户任务描述，实时循环会持续朝该目标操作窗口直到完成或停止。"),
+  model: realtimeModelInput.optional().describe("支持图像输入的模型。省略时使用插件选项 realtime.defaultModel。"),
+  fps: z.int().min(1).max(10).optional().describe("送给模型的帧率上限，默认 2。"),
+  maxSteps: z.int().min(1).max(100).optional().describe("最多动作步数，默认 30。"),
+  timeoutMs: z.int().min(1000).max(600_000).optional().describe("总超时毫秒，默认 120000。"),
+  stopOn: z.enum(["done", "timeout", "maxSteps"]).optional(),
+})
+const realtimeStatusInput = z.strictObject({
+  runId: name.optional().describe("desktop_realtime_run 返回的 runId；省略时列出当前会话的运行记录。"),
+})
+const realtimeStopInput = z.strictObject({
+  runId: name.optional().describe("要停止的 runId；省略时停止当前会话全部活跃实时运行。"),
+})
+
+function summarizeObservationData(data: unknown): RealtimeControlSummary[] {
+  if (!data || typeof data !== "object") return []
+  const source = data as {
+    elements?: unknown[]
+    observations?: unknown[]
+  }
+  const rows = [
+    ...(Array.isArray(source.elements) ? source.elements : []),
+    ...(Array.isArray(source.observations) ? source.observations : []),
+  ]
+  const result: RealtimeControlSummary[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue
+    const item = row as Record<string, unknown>
+    const control: RealtimeControlSummary = {}
+    if (typeof item.elementToken === "string") control.elementToken = item.elementToken
+    if (typeof item.role === "string") control.role = item.role
+    if (typeof item.label === "string") control.label = item.label
+    if (typeof item.value === "string") control.value = item.value
+    if (typeof item.enabled === "boolean") control.enabled = item.enabled
+    if (Array.isArray(item.actions))
+      control.actions = item.actions.filter((value): value is string => typeof value === "string")
+    if (typeof item.depth === "number") control.depth = item.depth
+    result.push(control)
+  }
+  return result
+}
 
 // Only these operations are public. The internal test entry also exercises refused Driver paths.
 const actionTools = {
@@ -178,11 +234,15 @@ type Platform = Pick<typeof helper, "installed" | "resolve" | "verify"> & {
 export function createDesktop(
   permission: Permission, driver: DesktopDriver | DesktopError, platform: Platform = helper,
   disabledElectronDragApps: readonly string[] = [], activity?: Activity, streams?: StreamManager,
+  realtimeOptions?: RealtimeOptions,
 ) {
   const withDesktopLock = createDesktopMutex()
   const stop = new AbortController()
   const mac = driver instanceof DesktopError ? process.platform === "darwin" : driver.macOS
   const streamManager = mac ? streams ?? new StreamManager({ activity }) : undefined
+  const realtimeRuntime = mac && streamManager
+    ? new RealtimeRuntime({ bridge: startRealtimeSession, options: realtimeOptions })
+    : undefined
 
   async function launch(client: DesktopDriver, id: string, app: Identity, running: App[], signal: AbortSignal) {
     const live = running.length ? running : await platform.resolve(app.appId, signal)
@@ -462,6 +522,235 @@ export function createDesktop(
     }
   }
 
+  async function startRealtimeSession(
+    call: RealtimeStartCall, target: Target, runId: string, signal: AbortSignal,
+  ): Promise<RealtimeWindowSession> {
+    const opSignal = AbortSignal.any([signal, stop.signal])
+    checkCancelled(opSignal)
+    if (driver instanceof DesktopError) throw driver
+    if (!mac || !streamManager) throw new DesktopError("unsupported_platform", "实时 Agent Runtime 仅支持 macOS。")
+    const permissionCall = call as unknown as Call
+    const apps = await platform.resolve(String(target.pid), opSignal)
+    checkCancelled(opSignal)
+    if (!apps.length) throw new DesktopError("target_changed", "目标进程已退出或无法核实，请重新列出窗口。")
+    if (apps.some(isSensitive)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
+    const app = apps[0]
+    if (app.pid !== target.pid || app.appId !== target.appId)
+      throw new DesktopError("target_changed", "PID 的实际应用身份与目标不符，请重新列出窗口。")
+    if (apps.some(other => other.appId !== app.appId))
+      throw new DesktopError("window_ambiguous", "有多个同名应用，请指定 appId 或 PID。")
+
+    const auth = {
+      sessionID: permissionCall.sessionID, agent: permissionCall.agent,
+      source: { type: "tool" as const, messageID: permissionCall.messageID, id: permissionCall.id },
+    }
+    await permission.assert({
+      ...auth, action: "desktop", resources: [app.appId], save: [app.appId],
+      metadata: {
+        tool: "desktop_realtime_run", mode: "background", app: app.name, appId: app.appId,
+        pid: target.pid, windowId: target.windowId, runId,
+        notice: "持续观察该窗口画面并自动执行键鼠操作直到任务结束或停止。",
+      },
+    })
+    checkCancelled(opSignal)
+
+    const verifiedApps = await platform.verify(apps, target.windowId, opSignal)
+    checkCancelled(opSignal)
+    const verifiedApp = verifiedApps[0] ?? app
+    const windowSize = verifiedApp.windowSize ?? app.windowSize
+    const windowImage = windowSize
+      ? windowImageSize(windowSize.width, windowSize.height, (verifiedApp.dpi ?? app.dpi ?? 72) / 72)
+      : undefined
+    await activity?.begin(call.sessionID, "background")
+    let stream
+    try {
+      stream = await streamManager.start({
+        sessionID: call.sessionID,
+        source: {
+          kind: "window",
+          target: { appId: app.appId, pid: app.pid, windowId: target.windowId },
+          appId: app.appId,
+          appName: app.name,
+          ...(windowImage && { windowImage }),
+          verify: async verifySignal => {
+            const [current] = await platform.verify([app], target.windowId, verifySignal)
+            if (current && isSensitive(current)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
+          },
+        },
+      })
+    } catch (error) {
+      await activity?.end(call.sessionID).catch(() => {})
+      throw error
+    }
+
+    const currentApp = async (lockSignal: AbortSignal): Promise<App> => {
+      checkCancelled(lockSignal)
+      const currentApps = await platform.resolve(String(target.pid), lockSignal)
+      checkCancelled(lockSignal)
+      if (!currentApps.length) throw new DesktopError("target_changed", "目标进程已退出或无法核实，请重新列出窗口。")
+      if (currentApps.some(isSensitive)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
+      const current = currentApps[0]
+      if (current.pid !== target.pid || current.appId !== target.appId)
+        throw new DesktopError("target_changed", "PID 的实际应用身份与目标不符，请重新列出窗口。")
+      const verified = await platform.verify(currentApps, target.windowId, lockSignal)
+      checkCancelled(lockSignal)
+      if (verified.some(isSensitive)) throw new DesktopError("sensitive_app", "默认禁止访问此敏感应用。")
+      return verified[0] ?? current
+    }
+
+    const readResultJson = (result: { content?: unknown }) => {
+      let text: string | undefined
+      if (typeof result.content === "string") text = result.content
+      else if (Array.isArray(result.content) && result.content[0] &&
+          typeof result.content[0] === "object" && "text" in result.content[0] &&
+          typeof (result.content[0] as { text?: unknown }).text === "string") {
+        text = (result.content[0] as { text: string }).text
+      }
+      if (!text) return {}
+      try {
+        const parsed = JSON.parse(text)
+        return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : {}
+      } catch {
+        throw new DesktopError("driver_error", "桌面操作返回了无法解析的结果。")
+      }
+    }
+
+    let closed = false
+    return {
+      appName: app.name,
+      stream,
+      async verify(verifySignal) {
+        const combined = AbortSignal.any([verifySignal, opSignal])
+        checkCancelled(combined)
+        await currentApp(combined)
+      },
+      async observe(observeSignal) {
+        const combined = AbortSignal.any([observeSignal, opSignal])
+        checkCancelled(combined)
+        return withDesktopLock(combined, async () => {
+          const verified = await currentApp(combined)
+          const result = await driver.windowState(call.sessionID, verified, {
+            target, includeTree: true, includeScreenshot: false,
+          }, combined)
+          checkCancelled(combined)
+          const data = readResultJson(result)
+          if (typeof data.snapshotId !== "string")
+            throw new DesktopError("driver_error", "窗口观察缺少 snapshotId。")
+          return {
+            snapshotId: data.snapshotId,
+            controls: summarizeObservationData(data),
+            truncated: data.truncated === true,
+          }
+        })
+      },
+      async act(action, snapshotId, frameSize, actSignal) {
+        const combined = AbortSignal.any([actSignal, opSignal])
+        checkCancelled(combined)
+        return withDesktopLock(combined, async () => {
+          const verified = await currentApp(combined)
+          let inputAction: InputAction
+          if (action.action === "click" || action.action === "scroll") {
+            const active = streamManager.activeWindowStream(call.sessionID, {
+              pid: target.pid, windowId: target.windowId,
+            })
+            if (!active || active.phase !== "connected" || !active.connected || active.framesSent <= 0 ||
+                !active.width || !active.height) {
+              return {
+                result: "refused", code: "stream_unavailable",
+                reason: "该窗口没有已连接并已发送画面的视频流，无法执行实时像素动作。",
+              } satisfies RealtimeActResult
+            }
+            if (frameSize.width !== active.width || frameSize.height !== active.height) {
+              return {
+                result: "refused", code: "coordinate_mismatch",
+                reason: `模型帧尺寸 ${frameSize.width}×${frameSize.height} 与视频流帧 ${active.width}×${active.height} 不一致。`,
+              } satisfies RealtimeActResult
+            }
+            inputAction = {
+              ...toInputAction(action, target, snapshotId),
+              videoFrame: { width: active.width, height: active.height },
+            } as InputAction
+          } else {
+            inputAction = toInputAction(action, target, snapshotId)
+          }
+          let result
+          try {
+            result = await driver.input(call.sessionID, verified, inputAction, combined)
+          } catch (error) {
+            if (combined.aborted || (error instanceof DesktopError && error.code === "cancelled")) throw error
+            if (error instanceof DesktopError) {
+              return {
+                result: ["driver_error", "helper_failed", "timeout"].includes(error.code) ? "error" : "refused",
+                code: error.code, reason: error.message,
+              } satisfies RealtimeActResult
+            }
+            return {
+              result: "error", code: "action_error",
+              reason: error instanceof Error ? error.message : String(error),
+            } satisfies RealtimeActResult
+          }
+          const data = readResultJson(result)
+          const effect = typeof data.effect === "string" ? data.effect : undefined
+          const mapped = effect === "confirmed" ? "confirmed"
+            : effect === "refused" ? "refused"
+            : effect === "unverifiable" || effect === "suspected_noop" ? "unverifiable"
+            : "error"
+          return {
+            result: mapped,
+            ...(typeof data.code === "string" && { code: data.code }),
+            ...(typeof data.reason === "string" && { reason: data.reason }),
+            ...(typeof data.route === "string" && { route: data.route }),
+            ...(effect && { effect }),
+          } satisfies RealtimeActResult
+        })
+      },
+      async close() {
+        if (closed) return
+        closed = true
+        await streamManager.stop(call.sessionID, stream.streamId).catch(() => {})
+        await activity?.end(call.sessionID).catch(() => {})
+      },
+    }
+  }
+
+  async function executeRealtime(
+    tool: "realtime_run" | "realtime_status" | "realtime_stop", input: unknown, call: Call,
+  ) {
+    const signal = AbortSignal.any([call.signal, stop.signal])
+    try {
+      checkCancelled(signal)
+      if (!mac || !realtimeRuntime)
+        throw new DesktopError("unsupported_platform", "实时 Agent Runtime 仅支持 macOS。")
+      if (tool === "realtime_run") {
+        const parsed = realtimeRunInput.safeParse(input)
+        if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
+        const request = parsed.data
+        const model = request.model ?? realtimeOptions?.defaultModel
+        if (!model)
+          throw new DesktopError("invalid_arguments", "需要提供 model，或配置插件选项 realtime.defaultModel。")
+        const result = await realtimeRuntime.run({
+          sessionID: call.sessionID,
+          agent: call.agent,
+          messageID: call.messageID,
+          id: call.id,
+          signal: call.signal,
+        }, { ...request, model })
+        return { content: JSON.stringify(result) }
+      }
+      if (tool === "realtime_status") {
+        const parsed = realtimeStatusInput.safeParse(input)
+        if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
+        return { content: JSON.stringify(realtimeRuntime.status(call.sessionID, parsed.data.runId)) }
+      }
+      const parsed = realtimeStopInput.safeParse(input)
+      if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
+      return { content: JSON.stringify(await realtimeRuntime.stop(call.sessionID, parsed.data.runId)) }
+    } catch (error) {
+      if (error instanceof DesktopError) return { content: JSON.stringify({ code: error.code, reason: error.message }) }
+      throw error
+    }
+  }
+
   return {
     background: (input: unknown, call: Call) => execute("action", input, call),
 
@@ -515,6 +804,26 @@ export function createDesktop(
           execute: (input, call) => executeStream("stream_stop", input, call),
         })
       }
+      if (mac && realtimeRuntime) {
+        editor.add({
+          name: "realtime_run", options,
+          description: "仅 macOS。在单次工具调用内对指定窗口建立实时观察—模型决策—后台操作—验证闭环，直到模型 done、用户取消、超时、达到步数上限或连续失败。开始时一次性申请该窗口的 desktop 应用授权，后续动作不逐次询问；动作仍经过白名单、坐标边界与无截图 window_state 刷新 snapshotId，像素坐标使用 video-frame。默认最多 30 步、120 秒、2 fps；仅后台操作，不切换窗口、不执行任意脚本。返回 runId、status、steps、summary、lastFrameSeq、stopReason 与动作日志。",
+          input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
+          execute: (input, call) => executeRealtime("realtime_run", input, call),
+        })
+        editor.add({
+          name: "realtime_status", options,
+          description: "仅 macOS。按 runId 返回实时运行的阶段、步数、最近动作、帧序号、模型连接状态和停止原因；省略 runId 返回当前会话的运行记录。",
+          input: z.toJSONSchema(realtimeStatusInput, { target: "draft-7" }),
+          execute: (input, call) => executeRealtime("realtime_status", input, call),
+        })
+        editor.add({
+          name: "realtime_stop", options,
+          description: "仅 macOS。停止指定 runId 或当前会话全部活跃实时运行，释放视频流、帧解码与模型请求；省略 runId 时停止当前会话全部运行。",
+          input: z.toJSONSchema(realtimeStopInput, { target: "draft-7" }),
+          execute: (input, call) => executeRealtime("realtime_stop", input, call),
+        })
+      }
       for (const [tool, definition] of Object.entries(actionTools)) {
         const positioned = tool === "click" || tool === "scroll"
         const supportsForeground = tool !== "set_value" && tool !== "launch"
@@ -550,6 +859,7 @@ export function createDesktop(
     },
 
     async endSession(id: string) {
+      if (realtimeRuntime) await realtimeRuntime.stopSession(id)
       if (streamManager) await streamManager.endSession(id)
       if (driver instanceof DesktopError || stop.signal.aborted) return
       await withDesktopLock(undefined, () => driver.endSession(id))
@@ -557,6 +867,7 @@ export function createDesktop(
 
     async dispose() {
       stop.abort()
+      if (realtimeRuntime) await realtimeRuntime.dispose()
       if (streamManager) await streamManager.dispose()
       if (!(driver instanceof DesktopError)) await withDesktopLock(undefined, () => driver.shutdown())
     },
