@@ -32,7 +32,8 @@ const files = [
   "README.md", "package.json",
   "LICENSE", "THIRD_PARTY_NOTICES.md", "bun.lock", "index.ts",
   ...(windows
-    ? ["build.ps1", "helper/windows/Program.cs", "helper/windows/Glow.cs", "helper/windows/Stream.cs", "helper/windows/Encoder.cs"]
+    ? ["build.ps1", "helper/windows/Program.cs", "helper/windows/WeChat.cs", "helper/windows/Unicode.cs",
+      "helper/windows/Glow.cs", "helper/windows/Stream.cs", "helper/windows/Encoder.cs"]
     : ["build.sh", "helper/main.swift", "helper/Glow.swift", "helper/Stream.swift"]),
   "src/actions.ts", "src/activity.ts", "src/desktop.ts", "src/driver.ts", "src/errors.ts", "src/helper.ts",
   "src/stream.ts", "src/stream-page.ts", "src/stream-client.ts", "src/frame-bridge.ts",

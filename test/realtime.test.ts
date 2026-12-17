@@ -230,6 +230,7 @@ function fixture(options: {
   const framesLog: string[] = []
   const decisions = [...(options.decisions ?? [])]
   const modelInputs: Array<{
+    focused?: boolean
     recentActions: unknown[]
     feedback?: string
     frame: {
@@ -470,6 +471,65 @@ test("WeChat runs request foreground Unicode input once and type method unicode 
   expect(f.postUnicode).toHaveBeenCalledWith(wechat.pid, target.windowId, "你好", expect.any(AbortSignal))
   expect(f.callTool).not.toHaveBeenCalled()
   await f.desktop.dispose()
+})
+
+const windowsChat = {
+  ...app, appId: "win32:exe:D:\\Apps\\WeChat\\WeChat.exe", dpi: 96, focused: true, integrity: 8192, hostIntegrity: 8192,
+}
+const chatRun = { target: { ...target, appId: windowsChat.appId }, goal: "填写测试草稿，不发送", model }
+const chatType = { action: "type", text: "测试🙂", method: "unicode" } as const
+
+test("Windows WeChat realtime permits only explicit tokenless Unicode text", () => {
+  for (const action of [
+    { ...chatType, elementToken: "edit" }, { ...chatType, method: undefined }, { ...chatType, text: "a\n" },
+    { ...chatType, text: "1".repeat(17) }, { ...chatType, text: "\u001b" },
+  ]) expect(() => validateRealtimeAction(action, chatRun.target)).toThrow(InvalidRealtimeAction)
+  expect(() => validateRealtimeAction(chatType, { appId: "win32:exe:D:\\WeChatAppEx.exe" })).toThrow(InvalidRealtimeAction)
+  expect(() => validateRealtimeAction(chatType, { appId: "com.tencent.xinWeChat" })).toThrow(InvalidRealtimeAction)
+  expect(toInputAction(chatType, chatRun.target, "obs-chat")).toEqual({
+    target: chatRun.target, snapshotId: "obs-chat", tool: "type", method: "unicode", mode: "foreground", text: chatType.text,
+  })
+})
+
+test("Windows WeChat realtime verifies the draft with a fresh frame even when thumbnails match", async () => {
+  const f = fixture({
+    app: windowsChat,
+    windowState: input => ({ ...state(input), elements: [], observations: [], degraded: true }),
+    decisions: [chatType, { action: "done", summary: "已核对草稿" }],
+    realtime: { frameSourceFactory: fakeFrames([], 5, true), frameDedupe: true },
+    postUnicode: mock(async () => ({ posted: 3 })),
+  })
+  const result = data(await f.call("realtime_run", chatRun))
+  expect(result).toMatchObject({ status: "done", steps: 1 })
+  expect(result.actions[0]).toMatchObject({ method: "unicode", posted: 3, result: "unverifiable", verifiedFrameSeq: 2 })
+  expect(JSON.stringify(result.actions)).not.toContain(chatType.text)
+  expect(f.modelInputs[0]!.focused).toBe(true)
+  expect(f.modelInputs[1]!.frame.data).toBeDefined()
+  expect(f.assert).toHaveBeenCalledTimes(2)
+  expect(f.assert).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "desktop_foreground", resources: [windowsChat.appId],
+  }))
+  expect(f.postUnicode).toHaveBeenCalledWith(windowsChat.pid, target.windowId, chatType.text, expect.any(AbortSignal))
+  expect(f.activate).not.toHaveBeenCalled()
+  expect(f.callTool).not.toHaveBeenCalled()
+  await f.desktop.dispose()
+})
+
+test("Windows WeChat realtime stops immediately on focus loss before or during input", async () => {
+  for (const focused of [false, true]) {
+    const f = fixture({
+      app: { ...windowsChat, focused }, decisions: [chatType, chatType],
+      postUnicode: mock(async () => ({ posted: 1, code: "target_focus_unconfirmed" })),
+    })
+    const result = data(await f.call("realtime_run", chatRun))
+    expect(result).toMatchObject({ status: "failed", steps: 1, stopReason: "target_focus_unconfirmed" })
+    expect(f.modelInputs).toHaveLength(1)
+    expect(f.postUnicode).toHaveBeenCalledTimes(focused ? 1 : 0)
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.callTool).not.toHaveBeenCalled()
+    expect(f.streams.stopped).toEqual(["stream-1"])
+    await f.desktop.dispose()
+  }
 })
 
 test("method unicode is rejected outside WeChat before any input is posted", async () => {

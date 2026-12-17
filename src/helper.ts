@@ -38,6 +38,11 @@ const running = identity.extend({
 export type Identity = z.infer<typeof identity>
 export type App = z.infer<typeof running>
 
+export function isWeChat(appId: string, mac: boolean) {
+  if (mac) return appId === "com.tencent.xinWeChat"
+  return /^win32:exe:[a-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*(?:Weixin|WeChat)\.exe$/i.test(appId)
+}
+
 const SENSITIVE_BUNDLES = new Set([
   "com.1password.1password",
   "com.agilebits.onepassword7",
@@ -95,13 +100,15 @@ async function run(args: string[], signal: AbortSignal): Promise<unknown> {
 }
 
 const unicodeResult = z.object({
-  posted: z.int().nonnegative(), code: z.string().optional(), reason: z.string().optional(),
+  posted: z.int().nonnegative(), partial: z.boolean().optional(), code: z.string().optional(), reason: z.string().optional(),
 })
 
 export async function postUnicode(pid: number, windowId: string, text: string, signal: AbortSignal) {
   checkCancelled(signal)
   // Keep draft text out of argv and permission metadata.
-  const task = execute(binary, ["type-unicode", String(pid), windowId], { encoding: "utf8", signal, timeout: 10_000 })
+  const task = execute(binary, ["type-unicode", String(pid), windowId], {
+    encoding: "utf8", signal, timeout: 10_000, windowsHide: true,
+  })
   task.child.stdin!.end(text)
   const { stdout } = await task
   return unicodeResult.parse(JSON.parse(stdout))
@@ -137,6 +144,10 @@ export const helper = {
   },
 
   async activate(app: App, windowId: string, signal: AbortSignal) {
+    if (app.appId.startsWith("win32:")) {
+      await run(["activate", String(app.pid), windowId, app.appId, app.started], signal)
+      return
+    }
     const current = z.array(running).parse(await run(["activate", String(app.pid), windowId], signal))
     const target = current.find(item =>
       item.pid === app.pid && item.appId === app.appId && item.started === app.started && item.focused === true)

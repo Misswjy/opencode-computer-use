@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { JpegFrame } from "../frame-bridge"
 import { DesktopError } from "../errors"
+import { isWeChat } from "../helper"
 import {
   actionLogEntry, InvalidRealtimeAction, parseRealtimeAction, trimControls, validateRealtimeAction,
 } from "./actions"
@@ -367,6 +368,7 @@ export class RealtimeRuntime {
               remainingMs: Math.max(0, startedAtMs + timeoutMs - Date.now()),
               target: input.target,
               ...(session.appName && { appName: session.appName }),
+              focused: observation.focused,
               frame: {
                 ...(!omitFrame && { data: currentFrame.data }),
                 width: currentFrame.width,
@@ -484,17 +486,23 @@ export class RealtimeRuntime {
           actions.push(log)
           steps = stepNumber
           setRecord({ steps, lastAction: { ...log } })
+          const unicode = action.action === "type" && action.method === "unicode"
+          if (unicode && (actResult.code || actResult.result === "refused" || actResult.result === "error"))
+            throw new DesktopError(actResult.code ?? "helper_failed", actResult.reason ?? "微信逐字输入中断，请核对草稿。")
           if (actResult.result === "refused" || actResult.result === "error") consecutiveFailures++
           else consecutiveFailures = 0
 
-          // 轻量验证：等待执行后的下一帧；短暂超时回退到最新帧，由下一次模型决策判断效果。
+          // A caret or a short draft can disappear in the 32×32 dedupe thumbnail.
+          const checkDraft = unicode || (action.action === "click" && isWeChat(input.target.appId, false))
+          if (checkDraft) lastSentSignature = undefined
           let verifiedSeq = currentFrame.seq
           try {
-            const next = await frames.waitForNext(currentFrame.seq, verificationTimeoutMs, controller.signal)
+            const after = checkDraft ? frames.latest()?.seq ?? currentFrame.seq : currentFrame.seq
+            const next = await frames.waitForNext(after, verificationTimeoutMs, controller.signal)
             currentFrame = next
             verifiedSeq = next.seq
           } catch (error) {
-            if (controller.signal.aborted) throw error
+            if (controller.signal.aborted || checkDraft) throw error
             if (error instanceof DesktopError && error.code === "frame_timeout") {
               const fallback = frames.latest()
               if (fallback) {

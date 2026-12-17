@@ -289,7 +289,7 @@ try {
   }
   if (release) {
     const catalog = `return search({namespace:"desktop", limit:30}).items.map(item => item.path).sort()`
-    const expected = ["click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll", "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows"]
+    const expected = [...(windows ? ["activate"] : []), "click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll", "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows"]
       .map(name => `tools.desktop.${name}`)
     assert.deepEqual(JSON.parse(await run(catalog)), expected)
     // Non-interactive `opencode run` rejects ask requests and prints their exact resources.
@@ -318,7 +318,7 @@ try {
     assert.deepEqual(JSON.parse(await run(catalog)), expected)
     const restored = JSON.parse(await run(`${list} return list`))
     assert(restored.windows.some((w: { target: typeof target }) => w.target.windowId === target.windowId))
-    console.log("PASS 发布包十五个工具、卸载后目录清空、重新加载后读取原窗口")
+    console.log(`PASS 发布包 ${expected.length} 个工具、卸载后目录清空、重新加载后读取原窗口`)
   }
   if (foreground) {
     // Unlike a physical click, a programmatic activation is considered self-activation

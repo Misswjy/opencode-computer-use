@@ -1,10 +1,11 @@
 import type { Plugin } from "@opencode/plugin"
 import type { ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
+import { isUnicodeText } from "./actions"
 import type { Activity } from "./activity"
 import { windowImageSize, windowsImageSize, type DesktopDriver } from "./driver"
 import { checkCancelled, DesktopError } from "./errors"
-import { helper, isSensitive, type App, type Identity } from "./helper"
+import { helper, isSensitive, isWeChat, type App, type Identity } from "./helper"
 import { toInputAction } from "./realtime/actions"
 import { RealtimeRuntime } from "./realtime/loop"
 import type {
@@ -46,6 +47,7 @@ const common = {
   mode: z.literal("background").optional(),
 }
 const interactive = { ...common, mode: z.enum(["background", "foreground"]).optional() }
+const activateInput = z.strictObject({ target: targetInput, mode: z.literal("foreground") })
 const screenshotInput = z.strictObject({ mode: z.literal("foreground"), display: z.literal("primary") })
 const pixel = z.int().nonnegative()
 const elementToken = name.describe("该快照 elements 中返回的控件令牌。")
@@ -63,10 +65,14 @@ const clickInput = z.strictObject({
   ...interactive, ...location, coordinateSpace, button: z.literal("left").optional(), count: z.literal(1).optional(),
   modifiers: z.array(z.literal("shift")).length(1).optional().describe("仅前台像素单击可用 [\"shift\"]。"),
 })
-const typeInput = z.strictObject({ ...interactive, elementToken, text: text.min(1) })
-const macTypeInput = typeInput.extend({
-  method: z.literal("unicode").optional().describe("仅微信前台：传 AXWindow 令牌，向已有光标逐字输入。省略时使用编辑控件。"),
+const macTypeInput = z.strictObject({
+  ...interactive, elementToken, text: text.min(1),
+  method: z.literal("unicode").optional().describe("仅微信前台：向已核对的光标位置逐字输入。省略时使用编辑控件。"),
 })
+const windowsTypeInput = macTypeInput.extend({ elementToken: elementToken.optional() }).refine(
+  input => input.method === "unicode" ? !input.elementToken : !!input.elementToken,
+  "Windows 普通输入需要 UIA Edit 令牌，微信前台逐字输入请省略 elementToken。",
+)
 const valueInput = z.strictObject({ ...common, elementToken, value: text })
 const keyInput = z.strictObject({ ...interactive, elementToken, combo: name })
 const macKeyInput = keyInput.extend({ elementToken: elementToken.optional() })
@@ -148,8 +154,8 @@ const actionTools = {
     description: "左键单击。优先用 elementToken；或使用像素 x、y，不能混用。像素默认来自最新窗口截图；有该窗口已连接的视频流时，可用 coordinateSpace:\"video-frame\" 传最新视频帧内的 x、y，并配最新快照的 snapshotId。仅前台像素单击可加 modifiers:[\"shift\"]。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
   },
   type: {
-    input: typeInput,
-    description: "向指定编辑控件的插入点输入原文，不替换整个字段。Windows 仅支持前台 UIA Edit 控件；macOS 微信前台自绘输入框已有光标时可使用 AXWindow 令牌和 method:\"unicode\" 逐字输入。前台只接受单批普通文本（最多 16 个 UTF-16 单元，不含回车、换行或制表符）。不要将插入请求改成赋值。",
+    input: windowsTypeInput,
+    description: "在插入点输入原文，普通输入需编辑控件令牌（Windows 仅前台 UIA Edit）。微信自绘输入框已确认光标时可显式用 mode:\"foreground\", method:\"unicode\" 逐字输入：Windows 桌面版 Weixin.exe / WeChat.exe 省略 elementToken，macOS 传 AXWindow 令牌。前台每批最多 16 个 UTF-16 单元，禁用回车、换行和 Tab。输入后核对草稿，不自动发送，不改用赋值。",
   },
   set_value: {
     input: valueInput,
@@ -290,7 +296,7 @@ export function createDesktop(
     return client.windows(id, await platform.verify(current, undefined, signal), signal, "started")
   }
 
-  async function execute(tool: "windows" | "window_state" | "action" | "screenshot", input: unknown, call: Call) {
+  async function execute(tool: "windows" | "window_state" | "activate" | "action" | "screenshot", input: unknown, call: Call) {
     const signal = AbortSignal.any([call.signal, stop.signal])
     let action: InputAction | undefined
     let launchId: string | undefined
@@ -328,19 +334,26 @@ export function createDesktop(
           return driver.screenshot(call.sessionID, signal)
         })
       }
-      const parsed = ({ windows: windowsInput, window_state: windowInput, action: actionInput })[tool].safeParse(input)
+      const parsed = ({
+        windows: windowsInput, window_state: windowInput, activate: activateInput, action: actionInput,
+      })[tool].safeParse(input)
       if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
       const request = parsed.data
       const op = "tool" in request ? request.tool : tool
       if ("snapshotId" in request) action = request
-      const mode = action?.mode ?? "background"
-      if (action?.tool === "type" && action.method === "unicode" &&
-          (mode !== "foreground" || action.target.appId !== "com.tencent.xinWeChat" || !action.elementToken))
-        throw new DesktopError("invalid_arguments", "逐字输入仅支持微信前台窗口，请指定 AXWindow 令牌。")
+      const mode = tool === "activate" ? "foreground" : action?.mode ?? "background"
+      if (action?.tool === "type" && action.method === "unicode") {
+        if (mode !== "foreground" || !isWeChat(action.target.appId, mac))
+          throw new DesktopError("invalid_arguments", "逐字输入仅支持微信前台窗口。")
+        if (!isUnicodeText(action.text))
+          throw new DesktopError("foreground_unavailable", "逐字输入仅支持 1–16 个 UTF-16 单元的普通文本。")
+      }
       // Both paths share the foreground text limit. Never turn text into a submit key.
       if (action?.tool === "type" && mode === "foreground" && (action.text.length > 16 || /[\r\n\t]/.test(action.text)))
         throw new DesktopError("foreground_unavailable", "前台插入只支持单批普通文本，已停止投递。")
       const target = "target" in request ? request.target : undefined
+      if (tool === "activate" && (mac || !target || !isWeChat(target.appId, false) || !platform.activate))
+        throw new DesktopError("invalid_arguments", "仅支持还原并置前已选定的 Windows 桌面版微信窗口。")
       const query = String("app" in request ? request.app : request.target.pid)
       const apps = await platform.resolve(query, signal)
       // A running instance and a different installed app may share a display name.
@@ -378,7 +391,9 @@ export function createDesktop(
         checkCancelled(signal)
         await permission.assert({
           ...grant, action: "desktop_foreground",
-          metadata: { ...metadata, notice: "前台操作可能移动真实鼠标、使用键盘或改变焦点。" },
+          metadata: { ...metadata, notice: tool === "activate"
+            ? "将还原并置前指定的微信窗口，改变当前焦点。此操作不会输入文字或发送消息。"
+            : "前台操作可能移动真实鼠标、使用键盘或改变焦点。" },
         })
       }
 
@@ -389,8 +404,15 @@ export function createDesktop(
           return launch(client, call.sessionID, app, apps, signal)
         }
         if (mode === "foreground") await activity?.begin(call.sessionID, mode)
+        if (tool === "activate" && target) {
+          // A minimized window cannot pass the normal visibility check until it has been restored.
+          client.invalidateSnapshot(call.sessionID, target)
+          await platform.activate!(apps[0], target.windowId, signal)
+        }
         let verified = await platform.verify(apps, target?.windowId, signal)
         checkCancelled(signal)
+        if (tool === "activate" && !verified[0]?.focused)
+          throw new DesktopError("target_focus_unconfirmed", "Windows 未将指定微信窗口置前。请用户手动点击该窗口。")
         if (mode === "background" && target) await activity?.begin(call.sessionID, mode)
         const focus = action && mode === "foreground" && target && (!mac || platform.activate)
           ? async (point?: { x: number; y: number }) => {
@@ -564,14 +586,15 @@ export function createDesktop(
       },
     })
     checkCancelled(opSignal)
-    const wechat = app.appId === "com.tencent.xinWeChat"
-    if (wechat) {
+    if (isWeChat(app.appId, mac)) {
       await permission.assert({
         ...auth, action: "desktop_foreground", resources: [app.appId], save: [app.appId],
         metadata: {
           tool: "desktop_realtime_run", mode: "foreground", app: app.name, appId: app.appId,
           pid: target.pid, windowId: target.windowId, runId,
-          notice: "实时运行在微信窗口逐字输入文字时会把该窗口置前并使用真实键盘事件；不会自动发送消息，每次只输入当前动作文本。",
+          notice: mac
+            ? "实时运行在微信窗口逐字输入文字时会把该窗口置前并使用真实键盘事件；不会自动发送消息，每次只输入当前动作文本。"
+            : "实时运行可向已在前台的微信窗口逐字输入，使用真实键盘事件；失焦即停止，输入动作不会发送消息。",
         },
       })
       checkCancelled(opSignal)
@@ -621,6 +644,7 @@ export function createDesktop(
             throw new DesktopError("driver_error", "窗口观察缺少 snapshotId。")
           return {
             snapshotId: data.snapshotId,
+            focused: verified.focused,
             controls: summarizeObservationData(data),
             truncated: data.truncated === true,
           }
@@ -645,19 +669,17 @@ export function createDesktop(
             }
             inputAction.videoFrame = { width: active.width, height: active.height }
           }
-          const foreground = action.action === "type" && action.method === "unicode"
-          const activate = foreground && platform.activate
+          const foreground = inputAction.mode === "foreground"
+          const focus = foreground && (!mac || platform.activate)
             ? async () => {
                 await activity?.hold(stream.streamId, "foreground")
-                await platform.activate!(verified, target.windowId, combined)
-                const fresh = await platform.verify([verified], target.windowId, combined)
-                checkCancelled(combined)
-                return fresh[0] ?? verified
+                if (mac) await platform.activate!(verified, target.windowId, combined)
+                return verifyCaptureWindow(target, captured, combined)
               }
             : undefined
           let result
           try {
-            result = await driver.input(call.sessionID, verified, inputAction, combined, activate)
+            result = await driver.input(call.sessionID, verified, inputAction, combined, focus)
           } catch (error) {
             if (combined.aborted || (error instanceof DesktopError && error.code === "cancelled")) throw error
             if (error instanceof DesktopError) {
@@ -787,7 +809,8 @@ export function createDesktop(
       const options = { namespace: "desktop", codemode: true }
       editor.add({
         name: "windows", options,
-        description: "按应用名称、appId 或 PID 查找正在运行的应用。授权后只列该应用的窗口，选择一个 target 交给 desktop_window_state。",
+        description: "按应用名称、appId 或 PID 查找正在运行的应用。授权后只列该应用的窗口，选择一个 target 交给 desktop_window_state。" +
+          (mac ? "" : "已获用户同意时，可用 activate 还原最小化的微信窗口并置前。"),
         input: z.toJSONSchema(windowsInput, { target: "draft-7" }),
         execute: (input, call) => execute("windows", input, call),
       })
@@ -815,6 +838,12 @@ export function createDesktop(
         input: z.toJSONSchema(streamStartInput, { target: "draft-7" }),
         execute: (input, call) => executeStream("stream_start", input, call),
       })
+      if (!mac) editor.add({
+        name: "activate", options,
+        description: "仅 Windows 桌面版微信。用户同意前台操作后，传 windows 返回的确切 target 和 mode:\"foreground\"，还原最小化的窗口并请求置前。需 desktop 和 desktop_foreground 授权。成功返回 focused:true 和新快照，不输入文字或发送消息。焦点失败时停止并请用户手动置前。",
+        input: z.toJSONSchema(activateInput, { target: "draft-7" }),
+        execute: (input, call) => execute("activate", input, call),
+      })
       editor.add({
         name: "stream_status", options,
         description: "查看当前会话的视频流状态、连接状态、分辨率与发送统计。省略 streamId 返回本会话的全部记录；停止或失败后保留最后状态。",
@@ -829,7 +858,7 @@ export function createDesktop(
       })
       editor.add({
         name: "realtime_run", options,
-        description: "对指定窗口持续观察、调用视觉模型、按白名单执行后台操作并验证。background:true 时授权、建流和首帧完成后返回 runId，结束时唤醒原会话；默认等待结果。一次性申请 desktop 应用授权。Windows 需要含 libx264 的 ffmpeg，支持点击、UIA 翻页、单键、显式整值替换、等待和结束。默认最多 30 步、120 秒、2 fps，自动去重降帧。返回状态、摘要、停止原因与动作日志。",
+        description: "对指定窗口持续观察、调用视觉模型、按白名单操作并验证。background:true 时授权、建流和首帧完成后返回 runId，结束时唤醒原会话；默认等待结果。启动时申请 desktop 授权，微信另需 desktop_foreground 才能逐字输入，Windows 微信须先置前。其余动作在后台执行。Windows 需要含 libx264 的 ffmpeg，支持点击、UIA 翻页、单键、显式整值替换、等待和结束。默认最多 30 步、120 秒、2 fps，自动去重降帧。返回状态、摘要、停止原因与动作日志。",
         input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
         execute: (input, call) => executeRealtime("realtime_run", input, call),
       })
@@ -854,16 +883,20 @@ export function createDesktop(
         editor.add({
           name: tool, options, description: definition.description + (!supportsForeground ? "" : mac
             ? " 默认后台。用户同意接管并授予前台授权后，显式传 mode:\"foreground\"；投递前会置前并复核目标窗口焦点，失败则停止。"
-            : " 默认后台。用户同意接管后须先将目标窗口置前，观察确认 focused:true，再显式传 mode:\"foreground\"。失焦即停止。"),
+            : " 默认后台。用户同意接管后须先将目标窗口置前（桌面版微信可用 activate），观察确认 focused:true，再显式传 mode:\"foreground\"。失焦即停止。"),
           input: {
             ...z.toJSONSchema(schema, { target: "draft-7" }),
             ...(tool === "click" && {
               if: { required: ["modifiers"] },
               then: { required: ["mode", "x", "y"], properties: { mode: { const: "foreground" } } },
             }),
-            ...(mac && tool === "type" && {
+            ...(tool === "type" && {
               if: { required: ["method"] },
-              then: { required: ["mode"], properties: { mode: { const: "foreground" } } },
+              then: {
+                required: ["mode"], properties: { mode: { const: "foreground" } },
+                ...(!mac && { not: { required: ["elementToken"] } }),
+              },
+              ...(!mac && { else: { required: ["elementToken"] } }),
             }),
             ...(positioned && { oneOf: [
               { required: ["elementToken"], not: { anyOf: [{ required: ["x"] }, { required: ["y"] }] } },

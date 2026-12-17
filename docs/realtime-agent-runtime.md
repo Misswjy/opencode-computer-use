@@ -1,6 +1,6 @@
 # 实时 Agent Runtime 设计方案（插件内闭环）
 
-**状态：macOS Apple Silicon 和 Windows 11 x64 已实现单窗口实时 Agent。** 提供 OpenAI 兼容图像模型适配器与 `desktop_realtime_run`、`desktop_realtime_status`、`desktop_realtime_stop` 三个工具，支持画面去重和动态降帧。Windows 仅后台操作，需要含 `libx264` 的 FFmpeg，详见[安装指南](./windows.md)。
+**状态：macOS Apple Silicon 和 Windows 11 x64 已实现单窗口实时 Agent。** 提供 OpenAI 兼容图像模型适配器与 `desktop_realtime_run`、`desktop_realtime_status`、`desktop_realtime_stop` 三个工具，支持画面去重和动态降帧。Windows 需要含 `libx264` 的 FFmpeg，详见[安装指南](./windows.md)。
 
 目标：在 `opencode-computer-use` 插件内增加一个由单次工具调用承载的实时观察—决策—操作—验证闭环，让模型可以持续看窗口画面并操作，接近 “freefall” 式体验。现有按需截图、视频流和 `video-frame` 坐标输入能力保持不变，作为底层设施复用。
 
@@ -126,7 +126,7 @@ realtime_run({
 |---|---|---|
 | `click` | `x,y` 或 Windows `elementToken` | 视频帧像素或控件单击，Windows Chromium 拒绝后台点击 |
 | `scroll` | `direction,by` 和对应定位 | macOS 使用 `x,y`；Windows 使用可滚动控件 `elementToken` 和 `by:"page"` |
-| `type` | `text, elementToken` | macOS 编辑控件或单独授权的微信前台 `unicode` |
+| `type` | `text, elementToken?, method?` | macOS 编辑控件需要令牌。微信前台 `method:"unicode"` 需额外授权，macOS 传 `AXWindow` 令牌，Windows 桌面版省略令牌 |
 | `set_value` | `value, elementToken` | Windows，仅在用户明确要求时替换整个控件值 |
 | `key` | `combo, elementToken?` | macOS 窗口级按键或控件令牌；Windows 需控件令牌且仅单键 |
 | `wait` | `ms`（上限如 2000） | 等待下一帧 |
@@ -260,4 +260,4 @@ realtime_run 调用
 3. **权限交互**：一次性授权在 OpenCode 当前权限提示体系中的呈现方式需要确认（按 `realtime_run` 工具动作还是合并进 `desktop`/`desktop_foreground` 授权）。
 4. **安全边界**：自动操作涉及发送消息、提交表单等不可逆动作，第一版是否默认禁止发送类操作，或要求任务 prompt 明确包含“允许发送”才放行？
 5. **上下文与成本**：每步传帧的成本较高，需要帧去重（画面未变化时不重复送模）、动态降帧、必要时只传最新帧。**已实现：** 运行时始终只保留最新 1 帧；`src/realtime/dedupe.ts` 用 32×32 灰度缩略图差异（解码失败回退 JPEG 字节哈希）判定画面是否变化，未变化时先等待变化帧，仍无变化则以省略图片的文本决策请求送模；`AdaptiveFrameRate` 按画面变化与模型延迟动态调整送模间隔并调用 `FrameBridge.setFps` 调整解码输出速率。阈值、等待时长、上下限及开关见 `RealtimeOptions`。
-6. **前台模式**：后台像素点击在某些应用（如 Electron）不可用；第一版仅支持后台，遇到无法后台操作的应用应停止并如实返回，不自动切前台。
+6. **前台模式**：仅微信逐字输入可在额外授权后使用前台。Windows 微信可在运行前手动置前或单独调用 `desktop_activate`；实时模型不能调用该工具，须确认 `window.focused:true` 和光标位置。每批至多 16 个 UTF-16 单元，输入中断即停止。Windows 微信点击和逐字输入后等待新帧并跳过一次画面去重，便于核对光标和短草稿。其他动作无法后台执行时停止，不自动切前台。

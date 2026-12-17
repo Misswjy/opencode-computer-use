@@ -1,6 +1,6 @@
 # OpenCode Computer Use 重写方案：后台优先的 macOS 与 Windows 桌面操作
 
-**状态：macOS Apple Silicon 和 Windows 11 x64 均已实现 15 个工具。** 两端都有后台应用授权、显式前台操作、主屏只读授权、红蓝光提示、无音频视频和实时 Agent。平台限制见 [README](../README.md#使用)。
+**状态：macOS Apple Silicon 提供 15 个工具，Windows 11 x64 提供 16 个工具。** 两端都有后台应用授权、显式前台操作、主屏只读授权、红蓝光提示、无音频视频和实时 Agent。Windows 另支持显式还原并置前桌面版微信窗口。平台限制见 [README](../README.md#使用)。
 
 ## 1. 用户体验与核心决策
 
@@ -36,7 +36,7 @@ Windows 11 x64、单屏 96 DPI、OpenCode 2.6.0、Bun 1.3.11、Cua Driver 0.76.2
 - `bun run test:foreground:driver`：Shift 单击、16 个 UTF-16 单元的单批文本及组合键在应用回调中取消，返回 `cancelled` 和 `unverifiable`，旧快照失效，按键和鼠标已释放，Driver 会话数归零。已送入系统的一批文本仍可完整生效，不能重放。
 - `bun run test:video:windows --display`：灰色测试板下的 B 窗流为 `960×150`，主屏流为 `960×540`，解码后分别为蓝窗和灰屏；验证控制通道、关键帧、调码率、窗口缩放失效和显式停流。Chrome 本机预览另验证 `1280×200` 实际播放且音轨为零。
 - `bun run test:agent:windows`：隔离 OpenCode 服务验证窗口流与 Agent 拒绝、主屏独立拒绝、本地模型接收 JPEG、按帧坐标点击、UIA 替换和翻页、动作回读与停流。
-- `bun run pack:windows`、`bun run test:release:windows`：按[安装指南](./windows.md)核对 ZIP、SHA-256 与 31 个文件，在含中文和空格的临时目录安装生产依赖、本机编译，核对 15 个工具、三类权限、卸载重载和缺失原生包诊断。源码包不捆绑 FFmpeg。
+- `bun run pack:windows`、`bun run test:release:windows`：按[安装指南](./windows.md)核对 ZIP、SHA-256 与 33 个文件，在含中文和空格的临时目录安装生产依赖、本机编译，核对 16 个工具、三类权限、卸载重载和缺失原生包诊断。源码包不捆绑 FFmpeg。
 
 窗口缩放、上下文和坐标按物理像素处理。副屏及混合 DPI、真实用户并行打字和外部视觉模型未在本轮验证。
 
@@ -136,7 +136,7 @@ OpenCode / Code Mode → desktop_* 工具
 | `helper/windows/`（新增） | 用 Win32 核对进程身份、窗口归属及当前前台 HWND，绘制不抢焦点的提示浮层 |
 | `package.json`、`bun.lock`、`build.sh`、`build.ps1`（新增）、`README.md` | 锁定 SDK 和原生包，分别说明两端构建、权限和使用步骤 |
 
-平台 helper 负责身份、权限、焦点、提示和视频。窗口枚举、控件树、截图和常规输入统一交给 Driver。macOS 构建 `bin/cua-helper`，支持微信专项逐字输入；Windows 独立构建 `bin/cua-helper.exe`，无需 Swift 或 `codesign`。
+平台 helper 负责身份、权限、焦点、提示、视频和微信前台逐字输入。窗口枚举、控件树、截图和常规输入统一交给 Driver。macOS 构建 `bin/cua-helper`；Windows 独立构建 `bin/cua-helper.exe`，无需 Swift 或 `codesign`。
 
 ### SDK 生命周期
 
@@ -150,7 +150,7 @@ OpenCode / Code Mode → desktop_* 工具
 
 ## 4. 工具设计
 
-两端在 `desktop` 命名空间注册 **15 个工具**：下列 9 个按需工具、3 个[视频流工具](./realtime-video-webrtc.md)和 3 个[实时 Agent 工具](./realtime-agent-runtime.md)。`desktop_drag` 因取消后仍继续投递而未注册。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
+两端在 `desktop` 命名空间共同注册 9 个按需工具、3 个[视频流工具](./realtime-video-webrtc.md)和 3 个[实时 Agent 工具](./realtime-agent-runtime.md)。Windows 额外注册 `desktop_activate`。`desktop_drag` 因取消后仍继续投递而未注册。模型不直接调用 SDK，也不能传入任意 Driver 方法名。
 
 ### 4.1 应用与窗口
 
@@ -158,13 +158,14 @@ OpenCode / Code Mode → desktop_* 工具
 |---|---|---|
 | `desktop_launch` | `app` | 按名称或 `appId` 解析已安装应用并授权，优先复用运行中的实例。只在可后台启动时调用 `launch_app` |
 | `desktop_windows` | `app` | 支持应用名称、`appId` 或 PID。授权后只列该应用的窗口，返回 `target`、标题、尺寸、可见和最小化状态 |
+| `desktop_activate` | `target`, `mode:"foreground"` | Windows 桌面版微信专用。核对进程和窗口身份，按需还原并请求置前，旧快照失效。核对前台 HWND 后返回新快照 |
 | `desktop_window_state` | `target`, `includeTree?`, `includeScreenshot?`, `query?`, `maxDepth?`, `maxElements?` | 调用 `get_window_state`，默认只读 AX / UIA 树，可同时取图或只取窗口截图。返回快照及本次观察结果。树和截图不能同时关闭 |
 | `desktop_screenshot` | `mode:"foreground", display:"primary"` | 独立授权后调用 `get_desktop_state`，只返回主屏图像和元数据 |
 
 应用名称不唯一时只提供必要的身份候选，不读取窗口内容。`desktop_launch` 不接收命令行、启动参数或任意文件路径，启动标识来自本机安装记录。启动后还没有可用窗口时返回应用身份和 `window_not_ready`，不再次启动。
 
 - **macOS：** 按已解析的 Bundle ID 后台启动。
-- **Windows 经典桌面应用：** 使用已核实的可执行文件和 `start_minimized:true`。系统不授予前台锁时返回 `background_unavailable`。最小化后须手动恢复窗口再观察。
+- **Windows 经典桌面应用：** 使用已核实的可执行文件和 `start_minimized:true`。系统不授予前台锁时返回 `background_unavailable`。最小化后需手动恢复窗口，桌面版微信也可另行授权调用 `desktop_activate`。
 - **Windows 打包应用：** 由系统代理激活，[不能保证冷启动不抢焦点](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/launch_app.rs#L453-L480)。首版只复用已运行实例，未运行时返回 `background_unavailable`，请用户打开。
 
 ### 4.2 输入与操作
@@ -172,14 +173,14 @@ OpenCode / Code Mode → desktop_* 工具
 | 工具 | 主要参数（另需窗口和快照） | 语义与路由 |
 |---|---|---|
 | `desktop_click` | `elementToken` 或 `x,y`，可选 `button:"left",count:1` | 仅左键单击，优先控件令牌；前台像素单击可加 `modifiers:["shift"]`，对应 Driver 的 `modifier` 数组 |
-| `desktop_type` | `text,elementToken` | 向编辑位置插入文字。Windows 仅前台 UIA Edit 控件，单批最多 16 个 UTF-16 单元 |
+| `desktop_type` | `text,elementToken?,method?` | 向编辑位置插入文字。Windows 支持前台 UIA Edit 控件或微信专用 `method:"unicode"`，单批最多 16 个 UTF-16 单元 |
 | `desktop_set_value` | `elementToken,value` | 仅后台，显式替换控件值。区分值已写入与业务已提交 |
 | `desktop_key` | `combo,elementToken?` | macOS 可省略令牌发送窗口级按键。Windows 必须提供控件令牌，后台仅单键，前台另支持 Ctrl+A/C/V/X/Y/Z 和 Shift+方向键/Home/End |
 | `desktop_scroll` | `direction,amount:1,by`，定位用 `elementToken` 或 `x,y` | macOS 按行或页滚动；Windows 后台仅控件令牌翻一页，前台仅像素定位 |
 
 所有输入都要求 `target` 和 `snapshotId`，默认 `mode:"background"`。两端点击、插入、按键和滚动还接受显式 `mode:"foreground"`。不接受 `display`、全局坐标或未指定窗口的输入。控件令牌与坐标互斥。工具 schema 和运行入口都拒绝缺少必填项或带有未声明字段的调用。
 
-`desktop_type` 和 Windows 的 `desktop_key` 必须提供控件令牌。macOS 的 `desktop_key` 省略控件令牌时仅向获准的指定窗口发送窗口级按键或快捷键，不聚焦页面内某个控件。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
+普通 `desktop_type` 和 Windows 的 `desktop_key` 必须提供控件令牌。微信自绘输入框可在确认光标和前台授权后逐字输入：macOS 传 `AXWindow` 令牌，Windows 用最新快照绑定已置前的微信窗口，省略令牌。macOS 的 `desktop_key` 省略控件令牌时仅向获准的指定窗口发送窗口级按键或快捷键，不聚焦页面内某个控件。Windows 上仅凭应用处于前台不能确定编辑位置。[UIA 后台输入](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76.2/libs/cua-driver/rust/crates/platform-windows/src/tools/type_text.rs#L1245-L1265)在读不到选区时可能追加文本；非空字段无法确认插入点时应在投递前拒绝。用户要替换整个值时才使用 `desktop_set_value`。
 
 ### 4.3 目标与坐标
 
@@ -245,14 +246,14 @@ Windows 的 [`list_apps`](https://github.com/trycua/cua/blob/cua-driver-rs-v0.76
 | 操作 | 需要的权限 | 调用约束 |
 |---|---|---|
 | 启动、列出窗口、读窗口、后台输入、窗口视频和实时 Agent | `desktop`，资源为 `appId` | 只访问已授权应用 |
-| 指定窗口前台输入 | `desktop` 和 `desktop_foreground`，资源均为 `appId` | 必须显式 `mode:"foreground"`，提示可能激活窗口、占用真实键鼠或改变焦点 |
+| 指定窗口前台输入或 Windows 微信置前 | `desktop` 和 `desktop_foreground`，资源均为 `appId` | 必须显式 `mode:"foreground"`，提示可能激活窗口、占用真实键鼠或改变焦点 |
 | 主屏截图、主屏流 | `desktop_display`，资源为 `primary` | `display:"primary"`，截图另需 `mode:"foreground"`，不带窗口目标，不授予输入权 |
 
 三种权限必须能独立询问和拒绝；如果宿主无法区分，暂不开放对应的前台或整屏入口。保留 OpenCode 的拒绝语义。
 
 后台无法完成时，返回原因和当前效果。若可能已经投递，先观察结果。用户同意前台操作并授予 `desktop_foreground` 后，显式 `mode:"foreground"` 调用会在投递前重新核对焦点；失焦则拒绝并消耗旧快照，不转为后台或粘贴重放。
 
-执行前核对实际前台窗口：macOS 在观察和投递前核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号，在独立授权后由 helper 激活目标应用并提升指定窗口。Windows 要求用户先置前，使用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID；像素路径另用 `WindowFromPoint` 验证落点。同一应用的另一个窗口也不算匹配。后台路径不会自动置前。
+执行前核对实际前台窗口：macOS 在观察和投递前核对 NSWorkspace 前台 PID 及 AX 焦点窗口编号，在独立授权后由 helper 激活目标应用并提升指定窗口。Windows 需先由用户置前或对桌面版微信显式调用 `desktop_activate`，使用 `GetForegroundWindow` 和 `GetWindowThreadProcessId` 核对 HWND 与 PID；像素路径另用 `WindowFromPoint` 验证落点。同一应用的另一个窗口也不算匹配。后台路径不会自动置前。
 
 ### 5.3 排队与投递
 

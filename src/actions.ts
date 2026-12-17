@@ -2,6 +2,11 @@ import type { ActionResult, ToolResult } from "@trycua/cua-driver"
 import type { InputAction } from "./desktop"
 import type { Snapshot } from "./driver"
 import { DesktopError, driverError } from "./errors"
+import { isWeChat } from "./helper"
+
+export function isUnicodeText(text: string) {
+  return text.length > 0 && text.length <= 16 && !/[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text)
+}
 
 function unavailable(reason: string): never {
   throw new DesktopError("background_unavailable", reason)
@@ -57,6 +62,12 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
         unavailable("macOS Driver 0.76.2 可能在取消后继续逐字替换原生单行文本，已停止赋值。")
       return { name: "set_value", element_token: action.elementToken, value: action.value } as const
     case "type":
+      if (action.method === "unicode") {
+        if (!foreground || !isWeChat(snapshot.target.appId, mac) || !isUnicodeText(action.text) ||
+            action.x !== undefined || (mac ? control?.role !== "AXWindow" : token !== undefined))
+          throw new DesktopError("invalid_arguments", "逐字输入仅支持微信前台窗口。macOS 需 AXWindow 令牌，Windows 不传控件令牌。")
+        return { name: "unicode", text: action.text } as const
+      }
       // macOS focus_by_pixel can proceed in background even when focus was not confirmed.
       if (!control) throw new DesktopError("target_focus_unconfirmed", "未能核实编辑焦点，请指定编辑控件令牌。")
       if (!mac) {
@@ -69,11 +80,6 @@ function parameters(action: InputAction, snapshot: Snapshot, mac: boolean) {
           throw new DesktopError("target_focus_unconfirmed", "无法确认 UIA 插入点或字段为空，已停止输入。")
         // Even a read-only Edit advertises set_value. Its WM_CHAR fallback outlives cancellation.
         unavailable("Windows Driver 0.76.2 无法排除取消后继续发送字符的输入路径，暂不支持后台插入。")
-      }
-      if (action.method === "unicode") {
-        if (control.role !== "AXWindow" || action.mode !== "foreground" || snapshot.target.appId !== "com.tencent.xinWeChat")
-          throw new DesktopError("invalid_arguments", "逐字输入需要微信前台窗口的 AXWindow 令牌。")
-        return { name: "unicode", text: action.text } as const
       }
       if (!["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role))
         throw new DesktopError("target_focus_unconfirmed", "请选择可编辑的文本控件。")

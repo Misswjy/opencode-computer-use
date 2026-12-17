@@ -82,10 +82,10 @@ function data(result: Result) {
   return JSON.parse(typeof content === "string" ? content : (content[0] as { text: string }).text)
 }
 
-test("the Windows registry exposes 15 tools with strict input schemas", async () => {
+test("the Windows registry exposes 16 tools with strict input schemas", async () => {
   const { call, tools, resolve } = fixture()
   expect(Object.keys(tools).sort()).toEqual([
-    "click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll",
+    "activate", "click", "key", "launch", "realtime_run", "realtime_status", "realtime_stop", "screenshot", "scroll",
     "set_value", "stream_start", "stream_status", "stream_stop", "type", "window_state", "windows",
   ])
   for (const tool of Object.values(tools)) {
@@ -237,6 +237,127 @@ test("Windows foreground input requires a safe control, a single text batch and 
   const fresh = data(await call("window_state", { target }))
   expect(data(await call("key", { ...base, snapshotId: fresh.snapshotId, combo: "shift+left" })).mode).toBe("foreground")
   expect(JSON.parse(callTool.mock.calls[1][1])).toMatchObject({ keys: ["shift", "left"], element_token: elementToken })
+})
+
+const windowsChat = { ...app, appId: "win32:exe:C:\\Program Files\\Tencent\\Weixin\\Weixin.exe", focused: true }
+const chatWindow = { ...target, appId: windowsChat.appId }
+const chatInput = { target: chatWindow, mode: "foreground", method: "unicode", text: " 你好🙂 " }
+
+test("Windows activation restores only the selected WeChat window after both permissions", async () => {
+  const callTool = mock(async () => reply({}))
+  const post = mock(async () => ({ posted: 0 }))
+  const f = fixture({ callTool }, false, [], post, true)
+  expect(fixture({}, true).tools.activate).toBeUndefined()
+  const request = { target: chatWindow, mode: "foreground" }
+  for (const change of [{ mode: undefined }, { mode: "background" }, { target }, { text: "x" }])
+    expect(data(await f.call("activate", { ...request, ...change })).code).toBe("invalid_arguments")
+  expect(f.resolve).not.toHaveBeenCalled()
+  expect(data(await f.call("activate", request)).code).toBe("target_changed")
+  f.resolve.mockResolvedValue([windowsChat])
+  const denied = new Error("foreground denied")
+  f.assert.mockResolvedValueOnce(undefined).mockRejectedValueOnce(denied)
+  await expect(f.call("activate", request)).rejects.toBe(denied)
+  expect(f.activate).not.toHaveBeenCalled()
+  expect(f.verify).not.toHaveBeenCalled()
+  let restored = false
+  f.activate.mockImplementation(async () => { restored = true })
+  f.verify.mockImplementation(async apps => {
+    if (!restored) throw new DesktopError("window_not_visible", "minimized")
+    return apps
+  })
+  const result = data(await f.call("activate", request))
+  expect(result).toMatchObject({ target: chatWindow, focused: true, snapshotId: expect.any(String) })
+  expect(f.assert).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "desktop_foreground", resources: [chatWindow.appId],
+    metadata: expect.objectContaining({ tool: "desktop_activate", windowId: chatWindow.windowId }),
+  }))
+  expect(f.activate).toHaveBeenCalledTimes(1)
+  expect(f.activate).toHaveBeenCalledWith(windowsChat, chatWindow.windowId, expect.any(AbortSignal))
+  expect(f.verify).toHaveBeenCalledWith([windowsChat], chatWindow.windowId, expect.any(AbortSignal))
+  expect(callTool).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
+})
+
+test("Windows activation that fails to obtain focus invalidates the previous snapshot and stops", async () => {
+  const post = mock(async () => ({ posted: 2 }))
+  const f = fixture({}, false, [], post, true)
+  f.resolve.mockResolvedValue([windowsChat])
+  const { snapshotId } = data(await f.call("window_state", { target: chatWindow }))
+  f.verify.mockResolvedValueOnce([{ ...windowsChat, focused: false }])
+  expect(data(await f.call("activate", { target: chatWindow, mode: "foreground" }))).toMatchObject({
+    code: "target_focus_unconfirmed", next: expect.stringContaining("停止输入"),
+  })
+  expect(data(await f.call("type", { ...chatInput, snapshotId })).code).toBe("stale_snapshot")
+  expect(f.activate).toHaveBeenCalledTimes(1)
+  expect(post).not.toHaveBeenCalled()
+})
+
+test("Windows WeChat can type into a focused, tokenless window once with both grants", async () => {
+  const post = mock(async () => ({ posted: 5 }))
+  const callTool = mock(async () => reply({}))
+  const f = fixture({ callTool, async getWindowState(input) {
+    return { ...state(input), elements: [], observations: [{ role: "Window", depth: 0 }], degraded: true }
+  } }, false, [], post, true)
+  f.resolve.mockResolvedValue([windowsChat])
+  expect(f.tools.type.input).toMatchObject({
+    properties: { method: { const: "unicode" } }, else: { required: ["elementToken"] },
+    then: { required: ["mode"], not: { required: ["elementToken"] } },
+  })
+  const tree = data(await f.call("window_state", { target: chatWindow }))
+  expect(tree).toMatchObject({ focused: true, elements: [], degraded: true })
+  const request = { ...chatInput, snapshotId: tree.snapshotId }
+  const denial = new Error("foreground denied")
+  f.assert.mockResolvedValueOnce(undefined).mockRejectedValueOnce(denial)
+  await expect(f.call("type", request)).rejects.toBe(denial)
+  expect(post).not.toHaveBeenCalled()
+  expect(data(await f.call("type", request))).toMatchObject({
+    mode: "foreground", method: "unicode", effect: "unverifiable", route: "global_input", posted: 5,
+  })
+  expect(f.assert).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "desktop_foreground", resources: [chatWindow.appId],
+  }))
+  expect(JSON.stringify(f.assert.mock.calls)).not.toContain(chatInput.text)
+  expect(post).toHaveBeenCalledWith(chatWindow.pid, chatWindow.windowId, chatInput.text, expect.any(AbortSignal))
+  expect(data(await f.call("type", request)).code).toBe("stale_snapshot")
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(f.activate).not.toHaveBeenCalled()
+  expect(callTool).not.toHaveBeenCalled()
+})
+
+test("Windows tokenless Unicode is explicit, WeChat-only and cannot carry keys or coordinates", async () => {
+  const f = fixture()
+  const input = { ...chatInput, snapshotId: "obs-test" }
+  for (const change of [
+    { mode: undefined }, { mode: "background" }, { method: undefined }, { method: "paste" },
+    { elementToken }, { x: 10, y: 5 }, { target }, { text: "" }, { text: "\0" },
+    ...["com.tencent.xinWeChat", "win32:aumid:Weixin!Weixin", "win32:exe:C:\\WeChatAppEx.exe",
+      "win32:exe:C:\\NotWeixin.exe", "win32:exe:C:\\WeChat.exe\\Pair.exe"].map(appId => ({ target: { ...target, appId } })),
+  ]) expect(data(await f.call("type", { ...input, ...change })).code).toBe("invalid_arguments")
+  for (const text of ["a\r", "a\n", "\t", "\b", "\u001b", "\u2028", "\u2029", "\ud800", "🙂".repeat(8) + "x"])
+    expect(data(await f.call("type", { ...input, text })).code).toBe("foreground_unavailable")
+  expect(data(await f.call("key", { target: chatWindow, snapshotId: "obs-test", combo: "return" })).code)
+    .toBe("invalid_arguments")
+  expect(f.resolve).not.toHaveBeenCalled()
+  expect(f.assert).not.toHaveBeenCalled()
+})
+
+test("Windows WeChat stops on lost focus or partial delivery and never activates or replays", async () => {
+  const post = mock(async () => ({ posted: 0, partial: true, code: "helper_failed" }))
+  const f = fixture({}, false, [], post, true)
+  f.resolve.mockResolvedValue([windowsChat])
+  const observe = async () => data(await f.call("window_state", { target: chatWindow })).snapshotId
+  const request = { ...chatInput, snapshotId: await observe() }
+  f.verify.mockResolvedValueOnce([windowsChat]).mockResolvedValueOnce([{ ...windowsChat, focused: false }])
+  expect(data(await f.call("type", request))).toMatchObject({ code: "target_focus_unconfirmed", effect: "refused" })
+  expect(data(await f.call("type", request)).code).toBe("stale_snapshot")
+  expect(post).not.toHaveBeenCalled()
+  request.snapshotId = await observe()
+  expect(data(await f.call("type", request))).toMatchObject({
+    effect: "unverifiable", code: "helper_failed", posted: 0, partial: true, next: expect.stringContaining("不要自动重放"),
+  })
+  expect(data(await f.call("type", request)).code).toBe("stale_snapshot")
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(f.activate).not.toHaveBeenCalled()
 })
 
 test("Windows video pixels initialize the native screenshot context without publishing an image", async () => {

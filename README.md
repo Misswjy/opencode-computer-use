@@ -2,7 +2,7 @@
 
 [OpenCode V2](https://opencode.ai) 的本地桌面插件。按应用授权，在后台启动应用、观察指定窗口并操作控件。
 
-**Windows 11 x64 和 macOS Apple Silicon** 均提供 15 个工具：窗口观察和后台操作共 8 个，另有独立主屏截图、3 个无音频 WebRTC 视频流工具和 3 个实时 Agent 工具。点击、插入、按键和滚动支持显式前台模式。
+**Windows 11 x64 和 macOS Apple Silicon** 共有 15 个相同的工具：窗口观察和后台操作共 8 个，另有独立主屏截图、3 个无音频 WebRTC 视频流工具和 3 个实时 Agent 工具。Windows 另有微信窗口还原和置前工具 `activate`。点击、插入、按键和滚动支持显式前台模式。
 
 **Windows 安装：** 从 [v0.5.0 发布页](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.5.0) 下载 `win32-x64.zip` 和对应的 `.sha256`，按 [Windows 安装指南](./docs/windows.md)校验并构建。视频流和实时 Agent 需要另外安装含 `libx264` 的 FFmpeg，普通窗口工具和截图可独立使用。
 
@@ -39,7 +39,7 @@
 
 也可[下载 macOS 发布包和 SHA-256 校验文件](https://github.com/Misswjy/opencode-computer-use/releases/latest)，按[手动安装指南](./docs/macos.md)使用 Bun 锁定依赖。从旧版升级时，请先核对已保存的 `desktop` 应用授权，它们也适用于后台输入。
 
-设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，macOS 微信前台逐字输入由 Swift helper 执行。无音频 WebRTC 实时视频流的演进方案见[实时视频流方案](./docs/realtime-video-webrtc.md)；单次工具调用内的实时观察—决策—操作—验证闭环见[实时 Agent Runtime 设计方案](./docs/realtime-agent-runtime.md)。
+设计和验收标准见[macOS 与 Windows 桌面操作重写方案](./docs/rewrite-plan.md)。常规桌面操作使用 Cua Driver，微信前台逐字输入由各平台的 helper 执行。无音频 WebRTC 实时视频流的演进方案见[实时视频流方案](./docs/realtime-video-webrtc.md)；单次工具调用内的实时观察—决策—操作—验证闭环见[实时 Agent Runtime 设计方案](./docs/realtime-agent-runtime.md)。
 
 ## 从仓库构建
 
@@ -105,8 +105,9 @@ bun run build:windows
 | `desktop_windows` | 必填 `app`，支持运行中的应用名称、`appId` 或 PID。返回每个窗口的 `target`、标题、宽高、可见和最小化状态。 |
 | `desktop_window_state` | 必填 `target`。默认读取 AX / UIA 树并刷新 `snapshotId`，不截图；可选 `query`、`maxDepth`、`maxElements`。设置 `includeScreenshot: true` 同时取图，再设置 `includeTree: false` 则只取图。该窗口视频流已连接时，响应会附带 `videoFrame` 帧尺寸提示，可用无截图快照配合 `video-frame` 坐标操作。 |
 | `desktop_launch` | `app` 为应用名称或 `appId`，优先复用运行中的实例并列出窗口。Windows 打包应用须先手动打开。不接受 PID、裸路径或启动参数。 |
+| `desktop_activate` | 仅 Windows 桌面版微信，传 `target` 和 `mode:"foreground"`。请求还原并置前指定窗口，核对焦点后返回最新快照。 |
 | `desktop_click` | 左键单击，指定 `elementToken` 或像素 `x,y`。像素默认是窗口截图坐标（`window-image`）；窗口视频流已连接时也可传 `coordinateSpace:"video-frame"`，用最新视频帧原生像素坐标配最新 `snapshotId`。前台像素单击可加 `modifiers:["shift"]`。macOS Electron 后台仅支持令牌，Windows Chromium 拒绝后台点击。 |
-| `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`。Windows 仅支持前台 UIA Edit，后台无法保证取消后停止发送字符。macOS 微信前台可显式选择 `method:"unicode"` 逐字输入。 |
+| `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`（Windows 仅前台 UIA Edit）。微信自绘输入框可显式选择前台 `method:"unicode"` 逐字输入，Windows 省略令牌，macOS 传 `AXWindow` 令牌。 |
 | `desktop_set_value` | 用 `elementToken` 指定控件，以字符串 `value` 替换整个值。支持滑块等控件；macOS 原生单行文本框暂不支持。 |
 | `desktop_key` | 指定 `combo` 和 `elementToken`，如 `left`、`return`。macOS 可省略令牌，向指定窗口发送窗口级按键或快捷键。Windows 必须提供控件令牌，后台仅单键，前台另支持 Ctrl+A/C/V/X/Y/Z 和 Shift+方向键/Home/End。 |
 | `desktop_scroll` | `direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 后台仅支持可滚动控件令牌和 `page`，前台仅像素 `x,y`。macOS 两种定位均可用。像素也支持 `coordinateSpace:"video-frame"`。 |
@@ -126,9 +127,9 @@ bun run build:windows
 
 WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`、`frame`（帧序号、关键帧标记、时间戳、字节数）等 JSON 事件；客户端可发送 `request_keyframe`、`set_bitrate`（`bitrateKbps`，手动设置后关闭自动码率）、`ping`、`get_stats`。`adaptiveBitrate: true` 时按 WebRTC 带宽估计在 300 kbps 到初始码率之间自动调整。
 
-**实时 Agent** 在开始时一次性申请应用授权，随后每步刷新窗口快照，将目标窗口的 JPEG、控件摘要、目标和最近动作发送给配置的视觉模型。请先确认模型提供方及内容范围。模型每步只可输出一个白名单动作。两端支持 `click`、`scroll`、`key`、`wait`、`done`；macOS 另支持 `type`。Windows 实时运行仅后台，允许控件或帧像素单击、UIA 翻页、控件单键及明确要求的 `set_value` 整值替换，禁止文本插入和组合键。模型输出非法时运行时要求修正一次，未通过校验的动作不会投递。
+**实时 Agent** 在开始时一次性申请应用授权，随后每步刷新窗口快照，将目标窗口的 JPEG、控件摘要、目标和最近动作发送给配置的视觉模型。请先确认模型提供方及内容范围。模型每步只可输出一个白名单动作。两端支持 `click`、`scroll`、`key`、`wait`、`done`；macOS 另支持编辑控件 `type`。Windows 后台允许控件或帧像素单击、UIA 翻页、控件单键及明确要求的 `set_value` 整值替换。两端的微信实时运行在启动时额外申请 `desktop_foreground`，仅 `type` 的 `method:"unicode"` 使用前台，Windows 微信需在运行前置前。模型输出非法时运行时要求修正一次，未通过校验的动作不会投递。
 
-第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`、OpenCode 已配置 provider 的 `baseURL/apiKey`（来自插件 provider inventory 与 `opencode.json`）、`OPENCODE_REALTIME_BASE_URL`/`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`/`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。`background:true` 的实时运行由插件进程持有，授权、窗口流与结果唤醒均不依赖外部 shell；`session.idle` 等普通生命周期事件不会终止活跃后台运行，`session.deleted`、插件卸载或 `realtime_stop` 会统一停止并清理。实时循环遇到 `target_focus_unconfirmed`、`target_changed`、`window_not_visible`、敏感应用、流/解码失败、模型错误、连续两次动作失败或非法动作重试仍失败时立即停止并如实返回；第一版仅支持后台操作。
+第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`、OpenCode 已配置 provider 的 `baseURL/apiKey`（来自插件 provider inventory 与 `opencode.json`）、`OPENCODE_REALTIME_BASE_URL`/`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`/`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。`background:true` 的实时运行由插件进程持有，授权、窗口流与结果唤醒均不依赖外部 shell；`session.idle` 等普通生命周期事件不会终止活跃后台运行，`session.deleted`、插件卸载或 `realtime_stop` 会统一停止并清理。微信逐字输入中断时实时运行立即停止，已投递的文字可能仍在草稿中，请先核对。其他停止条件见[实时 Agent 设计](./docs/realtime-agent-runtime.md#8-权限与安全)。
 
 为降低视觉模型成本，运行时每步只保留最新一帧 JPEG，并用 32×32 灰度缩略图差异（默认阈值 `0.01`，无法解码时回退 JPEG 字节哈希）做帧去重：画面未变化时先等待最多 `realtime.unchangedWaitMs`（默认 1200ms）的新变化帧；仍无变化则不重复向模型附图片，只发送文本状态与最近动作结果。动态帧率默认开启，画面静止或模型延迟升高时逐步降低送模频率并同步调整 `FrameBridge` 解码输出帧率（下限默认 0.5 fps），画面恢复变化且响应较快时逐步回升到请求的 `fps` 上限；可用插件选项 `realtime.frameDedupe:false`、`realtime.dynamicFps:false` 或对应阈值/等待时间选项调整。
 
@@ -165,11 +166,19 @@ desktop_window_state(target=<同一 target>, includeScreenshot=true)
 
 用户同意接管后，向 `click`、`type`、`key` 或 `scroll` 显式传入 `mode:"foreground"`，额外检查 `desktop_foreground`。前台输入可能移动鼠标或使用真实键盘，前台插入限一批普通文本（最多 16 个 UTF-16 单元，不含回车、换行、Tab）。
 
-- Windows 由用户先将目标窗口置前，重新观察确认 `focused:true`。插件在投递前核对前台 HWND、所属进程、快照和 DPI，像素操作还核对落点的顶层窗口。不会主动将后台窗口置前。
+- Windows 由用户先将目标窗口置前。桌面版微信也可经授权后单独调用 `tools.desktop.activate({target, mode:"foreground"})` 还原最小化窗口并置前，成功返回 `focused:true` 和新快照。隐藏到托盘且未最小化的窗口需手动打开。插件在投递前核对前台 HWND、所属进程、快照和 DPI，像素操作还核对落点的顶层窗口。
 - macOS 在获得独立前台授权并排队后，尝试把目标窗口置前，再核对系统前台 PID 和 AX 焦点窗口。
 - 遇到 `target_focus_unconfirmed` 时立即停止输入，手动点击目标窗口，再重新观察；同应用的另一个窗口也不算匹配。不要自动重放、连续截图或改用其他方式重试。弹窗和搜索结果需要单独观察并使用自己的快照。
 
-**macOS 微信逐字输入。** 微信（`com.tencent.xinWeChat`）的自绘聊天框没有暴露编辑控件时，先确认光标在目标输入框。用最新控件树中 `AXWindow` 的 `elementToken` 调用：
+**微信逐字输入。** 自绘聊天框没有暴露编辑控件时，先从最新视频帧或窗口图核对聊天对象、草稿和光标位置。Windows 桌面版微信（`win32:exe:` 对应 `Weixin.exe` 或 `WeChat.exe`）置前后，取最新 `snapshotId`，确认 `focused:true`，省略 `elementToken`：
+
+```js
+await tools.desktop.type({
+  target, snapshotId, mode: "foreground", method: "unicode", text: "中文测试",
+})
+```
+
+macOS 微信（`com.tencent.xinWeChat`）需额外传入最新控件树中 `AXWindow` 的 `elementToken`：
 
 ```js
 await tools.desktop.type({
@@ -177,7 +186,7 @@ await tools.desktop.type({
 })
 ```
 
-Swift helper 按字符发送 Unicode 键盘事件，间隔 150 毫秒，每个字符前复核前台进程和窗口。它不使用剪贴板，不按回车。窗口焦点不能证明光标在哪个控件；`posted` 仅表示已投递的字符数，结果为 `unverifiable` 时请核对草稿，尤其是中途失焦或取消时。省略 `method` 仍要求编辑控件，不自动切换输入方式。
+两端 helper 按字符发送 Unicode 键盘事件，间隔 150 毫秒，每个字符前复核前台进程和窗口。Windows 使用 `SendInput`，同一字符的 UTF-16 代理对一起投递。全程不使用剪贴板，不按回车。`posted` 仅表示已完整投递的字符数；`partial:true` 表示最后一个字符的事件只投递了一部分。请用新画面核对草稿，失焦或中断后不要重放。仅在用户明确要求发送且对象和草稿无误时，另行提交一次；Windows 可用视频帧定位“发送”按钮。省略 `method` 仍要求编辑控件。
 
 Shift 单击仅支持 `mode:"foreground"`、`modifiers:["shift"]` 和当前窗口截图的 `x,y`，不能搭配控件令牌。拖拽和多批次前台文本在 Driver 0.76.2 取消后仍会继续投递，见[前台中断验收记录](./docs/rewrite-plan.md#macos-p3-验收2026-12-16)。
 
@@ -199,7 +208,7 @@ bun run test:release:macos
 
 `pack` 命令使用 Windows 或 macOS 自带的 bsdtar，在 `dist/` 生成目标平台源码包（Windows ZIP / macOS tar.gz）和 SHA-256 校验文件，并核对解包内容。两个源码包都包含锁文件、插件与平台 helper 源码、构建脚本、技能、许可声明和安装指南。编译与 `test:release` 需要在目标平台执行。
 
-`test:release` 验收已有包：核对校验和与文件清单，在含中文和空格的独立目录安装生产依赖、编译，启动隔离 OpenCode 服务验证后台读写、权限、15 个工具、卸载及重载，再移出临时副本的原生包检查诊断。可在命令后传 CLI 绝对路径。
+`test:release` 验收已有包：核对校验和与文件清单，在含中文和空格的独立目录安装生产依赖、编译，启动隔离 OpenCode 服务验证后台读写、权限、工具目录、卸载及重载，再移出临时副本的原生包检查诊断。可在命令后传 CLI 绝对路径。
 
 ## 开发与验证
 

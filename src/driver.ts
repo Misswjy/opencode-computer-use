@@ -3,7 +3,7 @@ import type {
   CuaDriverLike, MacOsPermissionStatus, ToolResult, WindowElement, WindowObservation, WindowStateOutput,
 } from "@trycua/cua-driver"
 import type { InputAction, Target, WindowRequest } from "./desktop"
-import { postUnicode, type App, type Identity } from "./helper"
+import { isWeChat, postUnicode, type App, type Identity } from "./helper"
 import { inputCall, inputFailure, inputOutcome, uncertain } from "./actions"
 import { checkCancelled, DesktopError, driverError } from "./errors"
 import { dependencies } from "../package.json"
@@ -288,9 +288,15 @@ export class DesktopDriver {
       ...((launch || !windows.length) && { appId: apps[0].appId }),
       ...(!windows.length && { code: "window_not_ready", reason: "应用暂无可用窗口。" }),
       ...(hidden.length > 0 && {
-        hint: "存在隐藏或最小化窗口：优先选择 visible:true 且 minimized:false 的窗口；不要对 visible:false 的窗口反复重试。若没有可用可见窗口，请用户先手动显示窗口。",
+        hint: !this.macOS && hidden.some(win => win.minimized && isWeChat(win.target.appId, false))
+          ? "经用户同意后，可用 activate({target, mode:\"foreground\"}) 还原最小化的微信窗口并置前。不要反复读取 visible:false 的窗口。"
+          : "存在隐藏或最小化窗口：优先选择 visible:true 且 minimized:false 的窗口；不要对 visible:false 的窗口反复重试。若没有可用可见窗口，请用户先手动显示窗口。",
       }),
     }) }
+  }
+
+  invalidateSnapshot(id: string, target: Target) {
+    this.sessions.get(id)?.snapshots.delete(windowKey(target.pid, target.windowId))
   }
 
   async windowState(id: string, app: App, request: WindowRequest, signal: AbortSignal) {
@@ -453,11 +459,12 @@ export class DesktopDriver {
     // Once sent, even an unconfirmed gesture can change the UI. A second input needs a fresh observation.
     session.snapshots.delete(windowKey(app.pid, target.windowId))
     if (call.name === "unicode") {
-      const result = await this.typeUnicode(app.pid, target.windowId, call.text, signal).then(({ posted, code, reason }) => {
-        if (posted === 0) return { route: "none", effect: "refused", code, reason }
+      const result = await this.typeUnicode(app.pid, target.windowId, call.text, signal).then(({ posted, partial, code, reason }) => {
+        if (posted === 0 && !partial) return { route: "none", effect: "refused", posted, code, reason }
         return {
-          route: "global_input", effect: "unverifiable", posted, code, reason,
-          next: "请回读微信草稿核对实际输入，投递数量不代表写入成功，不要自动重放。",
+          route: "global_input", effect: "unverifiable", posted, partial, code, reason,
+          next: code ? "已停止输入，请核对微信草稿，不要自动重放或发送。"
+            : "请回读微信草稿核对实际输入，投递数量不代表写入成功，不要自动重放。",
         }
       }).catch(error => uncertain(signal.aborted ? "cancelled" : error.killed ? "timeout" : "helper_failed",
         "逐字输入已中断，可能已写入部分文字。"))

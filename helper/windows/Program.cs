@@ -39,6 +39,9 @@ internal static partial class Program
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, int index);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, [In] KeyboardInput[] inputs, int size);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(System.Drawing.Point point);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -216,6 +219,16 @@ internal static partial class Program
 
         var apps = new List<object>();
         int pid;
+        if ((args.Length == 3 && args[0] == "type-unicode") || (args.Length == 5 && args[0] == "activate"))
+        {
+            ulong hwnd;
+            if (!int.TryParse(args[1], out pid) || pid <= 0 || !ulong.TryParse(args[2], out hwnd) || hwnd == 0)
+                return new { posted = 0, code = "invalid_arguments", reason = "无效的微信窗口。" };
+            var window = new IntPtr(unchecked((long)hwnd));
+            if (args[0] == "activate") return ActivateWeChat(pid, window, args[3], args[4]);
+            using (var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false, true), false))
+                return TypeUnicode(pid, window, input.ReadToEnd());
+        }
         if (args.Length == 2 && args[0] == "installed")
         {
             Installed(args[1], apps);
@@ -242,7 +255,7 @@ internal static partial class Program
                 if (int.TryParse(value, out pid)) apps.Add(Identify(pid, null, new IntPtr(unchecked((long)hwnd)),
                     pixel ? (int?)x : null, pixel ? (int?)y : null));
         }
-        else return new { code = "bad_args", reason = "Expected status, installed, resolve or verify." };
+        else return new { code = "bad_args", reason = "Expected status, installed, resolve, verify, activate or type-unicode." };
         apps.RemoveAll(app => app == null);
         return new { apps };
     }

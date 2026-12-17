@@ -56,6 +56,7 @@ export type RealtimeControlSummary = {
 
 export type RealtimeObservation = {
   snapshotId: string
+  focused?: boolean
   controls: RealtimeControlSummary[]
   truncated?: boolean
 }
@@ -67,6 +68,7 @@ export type ModelDecisionInput = {
   remainingMs: number
   target: RealtimeTarget
   appName?: string
+  focused?: boolean
   frame: {
     data?: Buffer
     width: number

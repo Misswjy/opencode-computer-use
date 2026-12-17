@@ -94,7 +94,7 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
    '
    ```
 
-3. 若当前会话支持 Code Mode，查询 `search({namespace:"desktop", limit:30})`，应有 `windows`、`window_state`、`launch`、`click`、`type`、`set_value`、`key`、`scroll`、`screenshot`、`stream_start`、`stream_status`、`stream_stop`、`realtime_run`、`realtime_status`、`realtime_stop` 共 15 个工具。仅验证注册即可；不要为了安装测试读取用户窗口、截图或发送键鼠输入。若无法查看工具目录，明确说明哪一步未验证。
+3. 若当前会话支持 Code Mode，查询 `search({namespace:"desktop", limit:30})`，应有 `windows`、`window_state`、`launch`、`click`、`type`、`set_value`、`key`、`scroll`、`screenshot`、`stream_start`、`stream_status`、`stream_stop`、`realtime_run`、`realtime_status`、`realtime_stop` 共 15 个通用工具。使用本仓库含微信置前功能的 Windows 构建时，还应有 `activate`，共 16 个。仅验证注册即可；不要为了安装测试读取用户窗口、截图或发送键鼠输入。若无法查看工具目录，明确说明哪一步未验证。
 4. 告知用户在“系统设置 → 隐私与安全性”中为实际运行 OpenCode 服务的宿主开启辅助功能（控件与输入）及屏幕录制（截图）。这些授权由用户手动完成。`cua-helper status` 仅反映 helper 的状态，不能代替服务内验证。
 5. 报告版本、安装位置、修改的配置路径、配套技能路径、备份位置、验证结果和待办事项。建议用户打开计算器后，在交互会话中测试：“请列出计算器的窗口，读取其中一个窗口的控件并附上该窗口截图。”非交互 `opencode run` 默认会拒绝需要询问的请求。
 

@@ -59,18 +59,33 @@ FFmpeg 由用户单独安装，源码包不包含 FFmpeg、原生二进制文件
 
 先手动打开一个不含敏感信息的记事本窗口，在 OpenCode 中要求：“只列出记事本窗口，读取指定窗口的控件树和窗口截图。”核对授权应用、窗口标题和控件。Code Mode 中使用 `tools.desktop.windows({app:"记事本"})`，再使用 `tools.desktop.window_state({target, includeScreenshot:true})`。本机显示名称不同可改用 PID。
 
-共 15 个工具，以下省略 `tools.desktop.` 前缀：
+共 16 个工具，以下省略 `tools.desktop.` 前缀：
 
 | 用途 | 工具与限制 |
 |---|---|
 | 启动与观察 | `launch` 优先复用应用，未启动的打包应用请手动打开。`windows` 选窗口；`window_state` 返回 UIA 控件及最新 `snapshotId`，可选窗口截图。 |
 | 默认后台输入 | `click` 单次左击，优先控件令牌；Chromium 窗口拒绝后台点击。`key` 仅单键且需令牌。`scroll` 用可滚动控件令牌、`by:"page", amount:1`。`set_value` 仅在明确要求时替换整个值。后台 `type` 不支持，不能擅自改用赋值。 |
-| 显式前台输入 | 用户同意后手动将目标窗口置前，重新观察确认 `focused:true`，再传 `mode:"foreground"`。`click` 像素单击可加 `modifiers:["shift"]`。`type` 需 UIA Edit 令牌，一批最多 16 个 UTF-16 单元，禁用回车、换行和 Tab。`key` 需令牌，另支持 Ctrl+A/C/V/X/Y/Z 和 Shift+方向键/Home/End。`scroll` 需窗口图或视频帧内的像素坐标，`amount:1`。 |
+| 微信窗口置前 | `activate({target, mode:"foreground"})` 按指定 HWND 还原最小化的桌面版微信并请求置前，返回新快照。需 `desktop` 和 `desktop_foreground` 授权。 |
+| 显式前台输入 | 用户同意后先将目标窗口置前，重新观察确认 `focused:true`，再传 `mode:"foreground"`。`click` 像素单击可加 `modifiers:["shift"]`。普通 `type` 需 UIA Edit 令牌，微信逐字输入见下文。一批最多 16 个 UTF-16 单元，禁用回车、换行和 Tab。`key` 需令牌，另支持 Ctrl+A/C/V/X/Y/Z 和 Shift+方向键/Home/End。`scroll` 需窗口图或视频帧内的像素坐标，`amount:1`。 |
 | 主屏只读 | `screenshot({mode:"foreground", display:"primary"})` 返回 `desktop-image`，不能用于输入。 |
 | 视频 | `stream_start({target})` 或 `stream_start({display:"primary"})`；`stream_status` 查连接和发送统计，`stream_stop` 释放流。 |
-| 实时 Agent | `realtime_run` 仅对指定窗口执行后台操作，`realtime_status` 查询，`realtime_stop` 终止。 |
+| 实时 Agent | `realtime_run` 操作指定窗口，默认后台，微信逐字输入需前台授权。`realtime_status` 查询，`realtime_stop` 终止。 |
 
 输入须传同一窗口的原始 `target` 和最新 `snapshotId`。使用控件令牌或图像坐标，不能混用。每次投递后重新观察。失焦、窗口变化、取消或效果未知时停止并核对结果，不自动切换前台或重放。拖拽和连击未开放。权限较高的目标可能被 Windows UIPI 阻止，请用相同的普通用户权限运行。
+
+### 微信自绘输入框
+
+桌面版微信（`win32:exe:` 对应 `Weixin.exe` 或 `WeChat.exe`）需用户同意前台操作。先用 `windows` 选定窗口。若微信最小化或在后台，可在建流前单独调用 `await tools.desktop.activate({target, mode:"foreground"})`，也可手动置前。Windows 可能拒绝置前；焦点核对失败时立即停止并请用户操作。隐藏到托盘且未最小化的微信需手动打开。
+
+没有可用的编辑控件时，用最新视频帧或窗口图核对聊天对象、已有草稿和输入光标。用 `activate` 或 `window_state({target})` 返回的新快照确认 `focused:true`，即便 `elements:[]`，也可用返回的 `snapshotId` 逐字输入。省略 `elementToken` 和坐标：
+
+```js
+await tools.desktop.type({
+  target, snapshotId, mode: "foreground", method: "unicode", text: "中文测试",
+})
+```
+
+helper 每个字符投递前检查前台 HWND 和进程，使用 `SendInput` 的 `KEYEVENTF_UNICODE`，不操作剪贴板或按回车。`posted` 只统计已完整投递的字符；`partial:true` 表示还投递了下一个字符的部分事件。窗口焦点无法证明光标所在位置。请用输入后的画面核对草稿，失焦或投递中断立即停止。只有用户明确要求发送且对象和草稿相符时，才另行点击一次“发送”并确认新增消息气泡。
 
 ## 4. 视频与模型
 
@@ -92,6 +107,6 @@ await tools.desktop.realtime_run({
 })
 ```
 
-开始时一次性授权，后续动作不逐步询问。只允许单击、控件翻页、单键、明确要求的整值替换、等待和结束。默认上限 30 步、120 秒、2 fps 送模。`background:true` 在首帧后返回 `runId`，普通会话空闲时仍会运行，完成时唤醒原会话；可用 `realtime_stop({runId})` 提前停止。
+开始时一次性授权，后续动作不逐步询问。后台允许单击、控件翻页、单键、明确要求的整值替换、等待和结束。微信运行启动时还会申请 `desktop_foreground`，仅允许 `type` 搭配 `method:"unicode"` 使用前台，用户需保持目标窗口在前台。Windows 微信点击或逐字输入后，模型会收到新的画面以核对光标或草稿。默认上限 30 步、120 秒、2 fps 送模。`background:true` 在首帧后返回 `runId`，普通会话空闲时仍会运行，完成时唤醒原会话；可用 `realtime_stop({runId})` 提前停止。
 
 若提示 `driver_unavailable`，检查 `@trycua/cua-driver` 与 `@trycua/cua-driver-win32-x64-msvc` 均为 0.76.2。`helper_failed` 时先确认构建结果、交互会话和采集支持。视频不可用时先检查服务继承的 FFmpeg 路径、编码器及窗口可见性。卸载时从配置中移除插件 URL 及专属规则，重载服务。

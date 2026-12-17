@@ -1,6 +1,8 @@
 import { z } from "zod"
+import { isUnicodeText } from "../actions"
 import type { InputAction, Target } from "../desktop"
 import { DesktopError } from "../errors"
+import { isWeChat } from "../helper"
 import type {
   RealtimeAction,
   RealtimeActResult,
@@ -72,9 +74,17 @@ export function parseRealtimeAction(raw: unknown, frame: { width: number; height
 
 /** 与目标应用相关的附加白名单校验；失败按非法动作处理并重试一次。 */
 export function validateRealtimeAction(action: RealtimeAction, target: { appId: string }) {
-  if (target.appId.startsWith("win32:")) {
+  const windows = target.appId.startsWith("win32:")
+  if (action.action === "type" && action.method === "unicode") {
+    if (!isWeChat(target.appId, !windows) || (windows ? !!action.elementToken : !action.elementToken))
+      throw new InvalidRealtimeAction("微信前台逐字输入在 Windows 上须省略 elementToken，在 macOS 上须传 AXWindow 令牌。")
+    if (!isUnicodeText(action.text))
+      throw new InvalidRealtimeAction("微信逐字输入仅支持 1–16 个 UTF-16 单元的普通文本。")
+    return
+  }
+  if (windows) {
     if (action.action === "type")
-      throw new InvalidRealtimeAction("Windows 实时运行不支持插入。仅在明确要求替换整个值时使用 set_value。")
+      throw new InvalidRealtimeAction("Windows 实时运行仅支持微信前台逐字输入。仅在明确要求替换整个值时使用 set_value。")
     if (action.action === "scroll" && !("elementToken" in action))
       throw new InvalidRealtimeAction("Windows 后台滚动需要可滚动的控件令牌和 by:page。")
     if (action.action === "key" && (!action.elementToken || action.combo.includes("+")))
@@ -82,9 +92,6 @@ export function validateRealtimeAction(action: RealtimeAction, target: { appId: 
   } else if (action.action === "set_value" ||
       ((action.action === "click" || action.action === "scroll") && "elementToken" in action)) {
     throw new InvalidRealtimeAction("该实时控件动作仅支持 Windows。")
-  }
-  if (action.action === "type" && action.method === "unicode" && target.appId !== "com.tencent.xinWeChat") {
-    throw new InvalidRealtimeAction("method:\"unicode\" 仅支持微信窗口前台逐字输入。")
   }
 }
 
@@ -115,16 +122,15 @@ export function toInputAction(
     case "set_value":
       return { ...common, tool: "set_value", elementToken: action.elementToken, value: action.value }
     case "type":
-      if (!action.elementToken)
-        throw new DesktopError("target_focus_unconfirmed", "后台输入文字需要最新控件树中的编辑控件 elementToken。")
       if (action.method === "unicode") {
-        if (target.appId !== "com.tencent.xinWeChat")
-          throw new DesktopError("invalid_arguments", "method:\"unicode\" 仅支持微信窗口前台逐字输入。")
+        validateRealtimeAction(action, target)
         return {
-          ...common, mode: "foreground", tool: "type", method: "unicode",
-          elementToken: action.elementToken, text: action.text,
+          ...common, mode: "foreground", tool: "type", method: "unicode", text: action.text,
+          ...(action.elementToken && { elementToken: action.elementToken }),
         }
       }
+      if (!action.elementToken)
+        throw new DesktopError("target_focus_unconfirmed", "后台输入文字需要最新控件树中的编辑控件 elementToken。")
       return { ...common, tool: "type", elementToken: action.elementToken, text: action.text }
     case "key":
       return {
@@ -158,7 +164,8 @@ export function actionLogEntry(
       entry.by = action.by
       break
     case "type":
-      entry.text = action.text.length > 120 ? `${action.text.slice(0, 120)}…` : action.text
+      // Window-scoped Windows drafts stay out of the action log and subsequent model requests.
+      if (action.elementToken) entry.text = action.text.length > 120 ? `${action.text.slice(0, 120)}…` : action.text
       if (action.method) entry.method = action.method
       break
     case "key":
