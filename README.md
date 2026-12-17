@@ -101,21 +101,21 @@ bun install --frozen-lockfile
 | 工具 | 参数与结果 |
 |---|---|
 | `desktop_windows` | 必填 `app`，支持运行中的应用名称、`appId` 或 PID。返回每个窗口的 `target`、标题、宽高、可见和最小化状态。 |
-| `desktop_window_state` | 必填 `target`。默认读取 AX / UIA 树；可选 `query`、`maxDepth`、`maxElements`。设置 `includeScreenshot: true` 同时取图，再设置 `includeTree: false` 则只取图。 |
+| `desktop_window_state` | 必填 `target`。默认读取 AX / UIA 树并刷新 `snapshotId`，不截图；可选 `query`、`maxDepth`、`maxElements`。设置 `includeScreenshot: true` 同时取图，再设置 `includeTree: false` 则只取图。该窗口视频流已连接时，响应会附带 `videoFrame` 帧尺寸提示，可用无截图快照配合 `video-frame` 坐标操作。 |
 | `desktop_launch` | `app` 为应用名称或 `appId`，优先复用运行中的实例并列出窗口。Windows 打包应用须先手动打开。不接受 PID、裸路径或启动参数。 |
-| `desktop_click` | 左键单击，指定 `elementToken` 或窗口截图像素 `x,y`。macOS 前台像素单击可加 `modifiers:["shift"]`。macOS Electron 后台仅支持令牌，Windows Chromium 拒绝后台点击。 |
+| `desktop_click` | 左键单击，指定 `elementToken` 或像素 `x,y`。像素默认是窗口截图坐标（`window-image`）；该窗口视频流已连接时也可传 `coordinateSpace:"video-frame"`，用最新视频帧原生像素坐标配最新无截图快照的 `snapshotId`。macOS 前台像素单击可加 `modifiers:["shift"]`。macOS Electron 后台仅支持令牌，Windows Chromium 拒绝后台点击。 |
 | `desktop_type` | 用 `elementToken` 指定编辑控件，在插入点输入 `text`。仅 macOS 支持，网页输入框可能拒绝。微信前台可显式选择 `method:"unicode"` 逐字输入。 |
 | `desktop_set_value` | 用 `elementToken` 指定控件，以字符串 `value` 替换整个值。支持滑块等控件；macOS 原生单行文本框暂不支持。 |
 | `desktop_key` | 指定 `combo` 和 `elementToken`，如 `left`、`return`；macOS 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）。macOS 还支持 `shift+left` 等组合键，Windows 仅支持单键且必须提供控件令牌。 |
-| `desktop_scroll` | 指定 `elementToken` 或窗口截图像素 `x,y`，`direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 仅支持可滚动控件令牌和 `page`。 |
+| `desktop_scroll` | 指定 `elementToken` 或像素 `x,y`（同样支持 `coordinateSpace:"video-frame"`），`direction` 为 `up/down/left/right`，`amount:1`，`by` 为 `line` 或 `page`。Windows 仅支持可滚动控件令牌和 `page`。 |
 | `desktop_screenshot` | 仅 macOS。必须指定 `mode:"foreground", display:"primary"`，返回整个主屏的 `desktop-image`，可能包含其他应用。没有窗口快照，不能用于输入。 |
-| `desktop_stream_start` | 仅 macOS。二选一：`target` 或 `display:"primary"`；可选 `fps`（1–30，默认 15）、`maxWidth`/`maxHeight`（偶数，最大 1280×720）、`bitrateKbps`（默认 2500）、`adaptiveBitrate`（默认 false）。启动无音频的 H.264 实时视频流，返回 `streamId`、`signalingUrl`、`previewUrl` 和 `token`；立即返回，不创建快照。窗口流复用 `desktop` 授权，主屏流复用 `desktop_display` 授权。同一会话的新流会替换旧流，目标变化或会话结束时自动停止。 |
+| `desktop_stream_start` | 仅 macOS。二选一：`target` 或 `display:"primary"`；可选 `fps`（1–30，默认 15）、`maxWidth`/`maxHeight`（偶数，最大 1280×720）、`bitrateKbps`（默认 2500）、`adaptiveBitrate`（默认 false）。启动无音频的 H.264 实时视频流，返回 `streamId`、`signalingUrl`、`previewUrl`、`token`；窗口流还返回 `coordinateSpace`（`frame:"video-frame"`、帧 `width/height`、窗口图像网格 `windowImage` 与映射 `scale`）。立即返回，不创建快照。窗口流复用 `desktop` 授权，主屏流复用 `desktop_display` 授权。同一会话的新流会替换旧流，目标变化或会话结束时自动停止。 |
 | `desktop_stream_status` | 仅 macOS。可选 `streamId`。返回当前会话的视频流状态、连接状态、分辨率、当前码率、控制通道状态、实测吞吐（`throughput.sentFps`/`sentKbps`）与发送统计；流停止或失败后保留最后状态。 |
 | `desktop_stream_stop` | 仅 macOS。可选 `streamId`。停止指定流或当前会话全部活跃流，并释放采集进程、WebRTC 连接和本机信令端口。 |
 
 点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`。省略 `mode` 即后台操作。控件令牌和坐标不能混用。拖拽尚未开放。
 
-实时视频流只包含视频轨（H.264 Constrained Baseline），**不创建音频轨，也不请求麦克风权限**。信令服务和预览页只监听 `127.0.0.1` 并使用每次启动随机生成的 token；在浏览器打开 `previewUrl` 即可查看画面与连接指标。视频流不会生成 `snapshotId`，输入仍须通过 `window_state` 或 `screenshot` 获取最新快照。流与 `sessionID` 绑定；运行中会定期复核窗口身份，目标关闭、更换或应用变为敏感应用时停止。主屏流会持续读取整个主屏，可能包含其他应用。
+实时视频流只包含视频轨（H.264 Constrained Baseline），**不创建音频轨，也不请求麦克风权限**。信令服务和预览页只监听 `127.0.0.1` 并使用每次启动随机生成的 token；在浏览器打开 `previewUrl` 即可查看画面与连接指标。视频流不会生成 `snapshotId`，输入仍须通过 `window_state` 获取最新快照。窗口流连接后，画面核对使用最新视频帧；`window_state` 不带截图即可刷新 `snapshotId`，`click`/`scroll` 传 `coordinateSpace:"video-frame"` 和最新帧内的 `x,y`，插件按 `coordinateSpace` 元数据换算到窗口图像网格，因此有视频流时不再需要窗口截图。流与 `sessionID` 绑定；运行中会定期复核窗口身份，目标关闭、更换或应用变为敏感应用时停止。主屏流会持续读取整个主屏，可能包含其他应用，不能用于窗口输入。
 
 WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`、`frame`（帧序号、关键帧标记、时间戳、字节数）等 JSON 事件；客户端可发送 `request_keyframe`、`set_bitrate`（`bitrateKbps`，手动设置后关闭自动码率）、`ping`、`get_stats`。`adaptiveBitrate: true` 时按 WebRTC 带宽估计在 300 kbps 到初始码率之间自动调整。
 

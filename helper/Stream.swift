@@ -302,6 +302,8 @@ func runStream(_ args: [String]) -> Never {
     output.json(1, [
         "codec": "h264", "width": width, "height": height, "fps": fps,
         "bitrateKbps": bitrateKbps, "profileLevelId": "42e01f",
+        "sourceWidth": Double(contentRect.width), "sourceHeight": Double(contentRect.height),
+        "pointPixelScale": Double(scale),
     ])
     let configuration = SCStreamConfiguration()
     configuration.width = width

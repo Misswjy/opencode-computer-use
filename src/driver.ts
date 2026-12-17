@@ -27,6 +27,19 @@ export type Snapshot = {
   size?: { width: number; height: number }
   tokens: Map<string, { role: string; password: boolean; disabled: boolean; emptyEdit: boolean; scrollable: boolean; web: boolean }>
   image?: { width: number; height: number; coordinateSpace: "window-image" }
+  /** 无截图快照也记录与窗口截图一致的像素网格，仅用于换算 video-frame 坐标。 */
+  windowGrid?: { width: number; height: number }
+}
+
+/** 与 Driver 的 window_state 截图尺寸规则一致：按窗口点尺寸和 DPI 得到像素尺寸，再限制最长边到 MAX_DIMENSION。 */
+export function windowImageSize(width: number, height: number, scale = 1) {
+  const rawWidth = width * (scale > 0 ? scale : 1)
+  const rawHeight = height * (scale > 0 ? scale : 1)
+  const ratio = Math.min(1, MAX_DIMENSION / Math.max(rawWidth, rawHeight))
+  return {
+    width: Math.max(1, Math.round(rawWidth * ratio)),
+    height: Math.max(1, Math.round(rawHeight * ratio)),
+  }
 }
 
 type Session = { name: string; snapshots: Map<string, Snapshot> }
@@ -306,10 +319,16 @@ export class DesktopDriver {
 
     // Screenshot-only reads may reuse the Driver's tree ID. Issue a fresh observation either way.
     const snapshotId = `obs-${randomUUID()}`
+    const bounds = state.windowBounds ?? app.windowSize ?? undefined
+    const windowGrid = capture?.image
+      ? { width: capture.image.width, height: capture.image.height }
+      : this.macPermissions && bounds
+        ? windowImageSize(bounds.width, bounds.height, (app.dpi ?? 72) / 72)
+        : undefined
     session.snapshots.set(key, {
       id: snapshotId, driverId: state.snapshotId, target, started: app.started, dpi: app.dpi, focused: app.focused,
       // macOS only supplies windowBounds when a screenshot frame was captured.
-      size: state.windowBounds ?? app.windowSize ?? undefined, tokens: tree?.tokens ?? new Map(), image: capture?.image,
+      size: bounds, tokens: tree?.tokens ?? new Map(), image: capture?.image, windowGrid,
     })
     const text = JSON.stringify({
       target, snapshotId, focused: app.focused, treeSource: tree ? (this.macPermissions ? "AX" : "UIA") : undefined,
@@ -333,8 +352,25 @@ export class DesktopDriver {
   async input(id: string, app: App, action: InputAction, signal: AbortSignal, activate?: () => Promise<App>) {
     checkCancelled(signal)
     const { target, snapshotId, mode = "background" } = action
-    const snapshot = this.snapshot(id, app, target.windowId, snapshotId)
+    let snapshot = this.snapshot(id, app, target.windowId, snapshotId)
     const session = this.sessions.get(id)!
+    let effectiveAction = action
+    let effectiveSnapshot = snapshot
+    if ((action.tool === "click" || action.tool === "scroll") && action.coordinateSpace === "video-frame") {
+      const frame = action.videoFrame
+      const grid = snapshot.image ?? snapshot.windowGrid
+      if (!frame || !grid || action.x === undefined || action.y === undefined)
+        throw new DesktopError("invalid_arguments", "video-frame 坐标需要窗口视频帧尺寸和像素 x、y。")
+      if (action.x >= frame.width || action.y >= frame.height)
+        throw new DesktopError("coordinate_mismatch", `坐标必须在视频帧内（${frame.width}×${frame.height}）。`)
+      const x = Math.min(grid.width - 1, Math.max(0, Math.round(action.x * grid.width / frame.width)))
+      const y = Math.min(grid.height - 1, Math.max(0, Math.round(action.y * grid.height / frame.height)))
+      const { coordinateSpace: _space, ...rest } = action
+      effectiveAction = { ...rest, x, y }
+      effectiveSnapshot = { ...snapshot, image: { ...grid, coordinateSpace: "window-image" } }
+    }
+    action = effectiveAction
+    snapshot = effectiveSnapshot
     if (this.macPermissions && !this.macPermissions().accessibility)
       throw new DesktopError("system_permission_missing", "运行 OpenCode 服务的宿主缺少辅助功能权限。")
     if (!this.macPermissions && (app.hostIntegrity == null || app.integrity == null))

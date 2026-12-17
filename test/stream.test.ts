@@ -387,6 +387,15 @@ test("desktop registers stream tools, routes permissions, and cleans up streams"
 
     const windowed = data(await call("stream_start", { target, fps: 5 }))
     expect(windowed.source).toEqual({ kind: "window", target, appName: "Demo" })
+    expect(windowed.coordinateSpace).toEqual({
+      frame: "video-frame", width: 640, height: 360,
+      windowImage: { width: 800, height: 600 },
+      scale: { x: 800 / 640, y: 600 / 360 },
+    })
+    expect(manager.activeWindowStream("S", { pid: app.pid, windowId: target.windowId })).toMatchObject({
+      streamId: windowed.streamId, phase: "waiting", width: 640, height: 360, connected: false, framesSent: 0,
+    })
+    expect(manager.activeWindowStream("other", { pid: app.pid, windowId: target.windowId })).toBeUndefined()
     expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({
       action: "desktop", resources: [app.appId], save: [app.appId],
       metadata: expect.objectContaining({

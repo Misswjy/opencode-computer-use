@@ -1,6 +1,6 @@
 # 实时视频流方案：无音频 WebRTC 演进
 
-**状态：P0 已实现；P1 的控制通道、动态/自适应码率、吞吐指标、消费端订阅客户端和只读 JPEG 看屏桥接已实现；具体实时模型接入、经授权的输入回传与 P2 待实施。** 当前插件在 macOS 上提供 9 个按需观察与操作工具，窗口截图和主屏截图都是一次性快照；本次改动新增 3 个无音频 WebRTC 实时视频流工具（共 12 个），不改动现有工具契约和“最新快照才能输入”规则。首批范围为 macOS Apple Silicon，Windows 后续补齐。
+**状态：P0 已实现；P1 的控制通道、动态/自适应码率、吞吐指标、消费端订阅客户端、只读 JPEG 看屏桥接和视频帧坐标解耦已实现；具体实时模型接入与 P2 待实施。** 当前插件在 macOS 上提供 9 个按需观察与操作工具，窗口截图和主屏截图都是一次性快照；本次改动新增 3 个无音频 WebRTC 实时视频流工具（共 12 个），不改动现有工具契约和“最新快照才能输入”规则。窗口流元数据提供 `coordinateSpace` 映射（`video-frame` 帧像素 → `window-image` 网格），`click`/`scroll` 可传 `coordinateSpace:"video-frame"` 与最新帧内 `x,y`，配无截图 `window_state` 刷新的 `snapshotId` 使用；有视频流时视觉定位不再需要窗口截图。首批范围为 macOS Apple Silicon，Windows 后续补齐。
 
 ## 1. 目标与非目标
 
@@ -112,6 +112,7 @@ WebRTC 对端建立后，服务端打开名为 `control` 的有序可靠 DataCha
 - 客户端 → 服务端：`request_keyframe`、`set_bitrate`（`bitrateKbps`，手动设置后关闭自动码率）、`ping`、`get_stats`。
 - `adaptiveBitrate: true` 时，根据 WebRTC 发送端带宽估计在 300 kbps 与初始码率之间调节；helper 通过 stdin 的 `bitrate <kbps>` 动态更新 VideoToolbox 码率。手动 `set_bitrate` 或关闭自适应后保持固定码率。
 - 控制通道目前只控制视频流本身，不执行键鼠输入；需要操作桌面时继续走带最新 `snapshotId` 和既有授权的桌面工具。
+- 窗口流的 `ready` 消息及 `stream_start`/`stream_status` 返回 `coordinateSpace: { frame:"video-frame", width, height, windowImage:{width,height}, scale:{x,y} }`；`click`/`scroll` 使用 `coordinateSpace:"video-frame"` 时由插件按该映射换算到 Driver 窗口图像网格，`window_state`（无截图）仍负责刷新 `snapshotId` 与控件令牌。
 
 ### 5.4 消费端订阅客户端
 

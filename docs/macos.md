@@ -68,7 +68,7 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
 | 启动与观察 | `launch`、`windows`、`window_state`。启动优先复用实例；读取每次生成新的 `snapshotId`。 |
 | 指定窗口输入 | `click` 左键单击、`type` 插入、`set_value` 整值替换、`key` 按键、`scroll` 单单位滚动。传回原始 `target` 和最新 `snapshotId`，优先用 `elementToken`。macOS 的 `key` 可省略 `elementToken`，向后台指定窗口发送窗口级按键或快捷键（如 `cmd+t`）；Windows 必须提供控件令牌。坐标仅限点击、滚动，使用这次窗口截图内的像素。原生单行文本框不支持整值替换。 |
 | 主屏观察 | `screenshot({mode:"foreground", display:"primary"})` 仅返回主屏图，不能作为输入快照。 |
-| 实时视频流 | `stream_start({target})` 或 `stream_start({display:"primary"})` 启动无音频 H.264 WebRTC 流并返回 `previewUrl`；可选 `adaptiveBitrate` 开启自动码率。连接后附带 `control` DataChannel，可请求关键帧、设置码率或查询统计。`stream_status` 查看状态、控制通道与吞吐；`stream_stop` 停止并释放资源。视频流不创建 `snapshotId`，输入仍需最新窗口快照；同一会话新流替换旧流，目标变化、会话结束或插件卸载时自动停止。 |
+| 实时视频流 | `stream_start({target})` 或 `stream_start({display:"primary"})` 启动无音频 H.264 WebRTC 流并返回 `previewUrl`；可选 `adaptiveBitrate` 开启自动码率。连接后附带 `control` DataChannel，可请求关键帧、设置码率或查询统计。窗口流返回 `coordinateSpace` 映射，连接后可用最新视频帧坐标配 `coordinateSpace:"video-frame"` 操作，并用无截图 `window_state` 刷新 `snapshotId`。`stream_status` 查看状态、控制通道与吞吐；`stream_stop` 停止并释放资源。同一会话新流替换旧流，目标变化、会话结束或插件卸载时自动停止。 |
 
 输入默认在后台执行。每步后重新观察，效果未知或取消时先回读，避免重复输入。需前台接管时，先征得用户同意，仅对 `click`、`type`、`key`、`scroll` 显式传 `mode:"foreground"`；插件会在独立的 `desktop_foreground` 授权后置前目标窗口并重新核对焦点，失败则返回 `target_focus_unconfirmed` 并停止。前台像素单击可传 `modifiers:["shift"]`。前台文本限 16 个 UTF-16 单元且不含回车、换行或 Tab。拖拽未开放。遇到 `target_focus_unconfirmed` 时立即停止输入并请用户点击目标窗口，不要连续截图或自动重试；弹窗或搜索结果可能是同一应用的另一个窗口，需要重新列出窗口并单独观察。
 

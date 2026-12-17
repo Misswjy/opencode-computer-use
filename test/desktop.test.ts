@@ -36,6 +36,7 @@ function fixture(
   overrides: Partial<ConstructorParameters<typeof DesktopDriver>[0]> = {},
   mac = false, disabledElectronDragApps: string[] = [],
   typeUnicode?: ConstructorParameters<typeof DesktopDriver>[2], activateEnabled = false,
+  streams?: Parameters<typeof createDesktop>[5],
 ) {
   const events: string[] = []
   const sessions: string[] = []
@@ -66,7 +67,7 @@ function fixture(
   const verify = mock(async (apps: App[]) => apps)
   const activate = mock(async (_app: App, _windowId: string, _signal: AbortSignal) => {})
   const platform = activateEnabled ? { resolve, verify, installed, activate } : { resolve, verify, installed }
-  const desktop = createDesktop({ assert }, driver, platform, disabledElectronDragApps)
+  const desktop = createDesktop({ assert }, driver, platform, disabledElectronDragApps, undefined, streams)
   const tools: Record<string, Info> = {}
   desktop.register({ namespace() {}, add(tool) { tools[tool.name] = tool as Info } })
   async function call(name: string, input: unknown, id = "session-A", signal = new AbortController().signal) {
@@ -565,6 +566,48 @@ test("Windows checks the authorized HWND class before token and pixel clicks, ev
     }
   }
   expect(callTool).not.toHaveBeenCalled()
+})
+
+test("video-frame pixel coordinates refresh from a tree-only snapshot and map onto the window image grid", async () => {
+  const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  type ActiveStream = {
+    streamId: string; phase: string; width: number; height: number; connected: boolean; framesSent: number
+  }
+  const activeWindowStream = mock((): ActiveStream | undefined => ({
+    streamId: "stream-1", phase: "connected", width: 640, height: 360, connected: true, framesSent: 3,
+  }))
+  const streams = {
+    activeWindowStream, async endSession() {}, async dispose() {},
+  } as unknown as Parameters<typeof createDesktop>[5]
+  const { call, assert } = fixture({ callTool }, true, [], undefined, false, streams)
+  const tree = data(await call("window_state", { target }))
+  const base = { target, snapshotId: tree.snapshotId, coordinateSpace: "video-frame" }
+  expect(data(await call("click", { ...base, x: 160, y: 90 }))).toMatchObject({ mode: "background", effect: "unverifiable" })
+  expect(callTool).toHaveBeenCalledTimes(1)
+  const [name, json] = callTool.mock.calls[0]
+  expect(name).toBe("click")
+  // 窗口 400×300 @96dpi -> 533×400 窗口图像网格；640×360 视频帧中心映射到 (133,100)。
+  expect(JSON.parse(json)).toMatchObject({ x: 133, y: 100 })
+  expect(activeWindowStream).toHaveBeenCalledWith("session-A", { pid: app.pid, windowId: target.windowId })
+  expect(assert).toHaveBeenLastCalledWith(expect.objectContaining({ action: "desktop", metadata: expect.objectContaining({ tool: "desktop_click" }) }))
+
+  const stale = data(await call("click", { ...base, x: 10, y: 10 }))
+  expect(stale.code).toBe("stale_snapshot")
+  const fresh = data(await call("window_state", { target }))
+  expect(data(await call("click", { ...base, snapshotId: fresh.snapshotId, x: 640, y: 0 })).code).toBe("coordinate_mismatch")
+  expect(data(await call("click", { ...base, snapshotId: fresh.snapshotId, elementToken, x: 1, y: 1 })).code).toBe("invalid_arguments")
+  expect(data(await call("click", { target, snapshotId: fresh.snapshotId, coordinateSpace: "video-frame", elementToken })).code).toBe("invalid_arguments")
+  expect(data(await call("click", { target, snapshotId: fresh.snapshotId, x: 1, y: 1 })).code).toBe("coordinate_mismatch")
+  expect(callTool).toHaveBeenCalledTimes(1)
+
+  activeWindowStream.mockReturnValueOnce({
+    streamId: "stream-1", phase: "waiting", width: 640, height: 360, connected: false, framesSent: 0,
+  })
+  const waiting = data(await call("click", { ...base, snapshotId: fresh.snapshotId, x: 10, y: 10 }))
+  expect(waiting.code).toBe("stream_unavailable")
+  activeWindowStream.mockReturnValueOnce(undefined)
+  expect(data(await call("click", { ...base, snapshotId: fresh.snapshotId, x: 10, y: 10 })).code).toBe("stream_unavailable")
+  expect(callTool).toHaveBeenCalledTimes(1)
 })
 
 test("background typing cannot use a guessed focus, password control or unconfirmed pixel location", async () => {

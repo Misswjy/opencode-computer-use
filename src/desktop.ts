@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
 import type { Activity } from "./activity"
-import type { DesktopDriver } from "./driver"
+import { windowImageSize, type DesktopDriver } from "./driver"
 import { checkCancelled, DesktopError } from "./errors"
 import { helper, isSensitive, type App, type Identity } from "./helper"
 import { StreamManager } from "./stream"
@@ -38,6 +38,7 @@ const interactive = { ...common, mode: z.enum(["background", "foreground"]).opti
 const screenshotInput = z.strictObject({ mode: z.literal("foreground"), display: z.literal("primary") })
 const pixel = z.int().nonnegative()
 const elementToken = name.describe("该快照 elements 中返回的控件令牌。")
+const coordinateSpace = z.enum(["window-image", "video-frame"]).optional().describe("像素坐标空间：默认 window-image（窗口截图）；传 video-frame 表示 x、y 来自该窗口最新视频帧（latest.jpg 原生分辨率），插件会按流元数据换算。需配合最新 snapshotId。")
 const location = { elementToken: elementToken.optional(), x: pixel.optional(), y: pixel.optional() }
 const button = z.enum(["left", "middle", "right"]).optional()
 const text = z.string().regex(/^[^\0]*$/)
@@ -48,7 +49,7 @@ const launchName = name.refine(value =>
 
 const launchInput = z.strictObject({ app: launchName })
 const clickInput = z.strictObject({
-  ...interactive, ...location, button: z.literal("left").optional(), count: z.literal(1).optional(),
+  ...interactive, ...location, coordinateSpace, button: z.literal("left").optional(), count: z.literal(1).optional(),
 })
 const macClickInput = clickInput.extend({
   modifiers: z.array(z.literal("shift")).length(1).optional().describe("仅前台窗口截图坐标可用 [\"shift\"]。"),
@@ -61,7 +62,7 @@ const valueInput = z.strictObject({ ...common, elementToken, value: text })
 const keyInput = z.strictObject({ ...interactive, elementToken, combo: name })
 const macKeyInput = keyInput.extend({ elementToken: elementToken.optional() })
 const scrollInput = z.strictObject({
-  ...interactive, ...location, direction: z.enum(["up", "down", "left", "right"]),
+  ...interactive, ...location, coordinateSpace, direction: z.enum(["up", "down", "left", "right"]),
   amount: z.literal(1), by: z.enum(["line", "page"]),
 })
 const evenWidth = z.int().min(320).max(1280).refine(value => value % 2 === 0, "宽度须为 320–1280 的偶数。")
@@ -87,7 +88,7 @@ const actionTools = {
   },
   click: {
     input: clickInput,
-    description: "左键单击。优先用 elementToken；或使用最新窗口截图内的像素 x、y，不能混用。macOS 仅前台像素单击可加 modifiers:[\"shift\"]。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
+    description: "左键单击。优先用 elementToken；或使用像素 x、y，不能混用。像素坐标默认来自最新窗口截图（coordinateSpace:\"window-image\"）；有该窗口已连接的视频流时，可用 coordinateSpace:\"video-frame\" 直接传最新视频帧（latest.jpg 原生尺寸）内的 x、y，并配最新无截图快照的 snapshotId。macOS 仅前台像素单击可加 modifiers:[\"shift\"]。macOS Electron 后台仅接受令牌，Windows Chromium 不支持后台点击。",
   },
   type: {
     input: typeInput,
@@ -103,7 +104,7 @@ const actionTools = {
   },
   scroll: {
     input: scrollInput,
-    description: "滚动一个单位，使用 elementToken 或最新窗口截图的像素 x、y。Windows 只支持可滚动控件令牌和 by=page。回读窗口确认实际位置。",
+    description: "滚动一个单位，使用 elementToken 或像素 x、y。像素坐标默认为最新窗口截图内的坐标；有该窗口已连接的视频流时可用 coordinateSpace:\"video-frame\" 传最新视频帧内的 x、y，并配最新无截图快照的 snapshotId。Windows 只支持可滚动控件令牌和 by=page。回读窗口确认实际位置。",
   },
 }
 
@@ -124,10 +125,15 @@ const actionInput = z.discriminatedUnion("tool", [
     return input.x !== undefined && input.y !== undefined && !input.elementToken
   return !!input.elementToken || input.tool === "type"
 }, "定位只能使用一个 elementToken 或一对 x、y。").refine(input =>
+  !("coordinateSpace" in input) || input.coordinateSpace === undefined || input.x !== undefined,
+  "coordinateSpace 仅用于带 x、y 的像素定位。").refine(input =>
   input.tool !== "click" || !input.modifiers || (input.mode === "foreground" && input.x !== undefined),
   "Shift 单击需要显式前台模式和窗口截图坐标。")
 
-export type InputAction = Exclude<z.infer<typeof actionInput>, { tool: "launch" }>
+export type InputAction = Exclude<z.infer<typeof actionInput>, { tool: "launch" }> & {
+  /** 由 desktop 在执行前按活跃视频流填入，调用方不能直接提供。 */
+  videoFrame?: { width: number; height: number }
+}
 
 function waitForTurn(previous: Promise<void>, signal: AbortSignal): Promise<void> {
   checkCancelled(signal)
@@ -311,10 +317,46 @@ export function createDesktop(
               return verified[0]
             }
           : undefined
-        if (action) return client.input(call.sessionID, verified[0], action, signal, activate)
-        return "target" in request
-          ? client.windowState(call.sessionID, verified[0], request, signal)
-          : client.windows(call.sessionID, verified, signal)
+        if (action) {
+          if ("coordinateSpace" in action && action.coordinateSpace === "video-frame") {
+            const stream = target && streamManager?.activeWindowStream(call.sessionID, {
+              pid: target.pid, windowId: target.windowId,
+            })
+            if (!stream || stream.phase !== "connected" || !stream.connected || stream.framesSent <= 0 ||
+                !stream.width || !stream.height)
+              throw new DesktopError("stream_unavailable",
+                "该窗口没有已连接并已发送画面的视频流，无法使用 video-frame 坐标；请先启动并连接该窗口的视频流，或改用窗口截图坐标。")
+            action = { ...action, videoFrame: { width: stream.width, height: stream.height } }
+          }
+          return client.input(call.sessionID, verified[0], action, signal, activate)
+        }
+        if ("target" in request) {
+          const result = await client.windowState(call.sessionID, verified[0], request, signal)
+          const stream = target && streamManager?.activeWindowStream(call.sessionID, {
+            pid: target.pid, windowId: target.windowId,
+          })
+          if (!stream || stream.phase !== "connected" || !stream.width || !stream.height) return result
+          const hint = {
+            streamId: stream.streamId, width: stream.width, height: stream.height, coordinateSpace: "video-frame" as const,
+          }
+          if (typeof result.content === "string") {
+            try {
+              return { ...result, content: JSON.stringify({ ...JSON.parse(result.content), videoFrame: hint }) }
+            } catch {
+              return result
+            }
+          }
+          if (Array.isArray(result.content) && result.content[0]?.type === "text") {
+            try {
+              const first = result.content[0] as { type: "text"; text: string }
+              return { ...result, content: [{ ...first, text: JSON.stringify({ ...JSON.parse(first.text), videoFrame: hint }) }, ...result.content.slice(1)] }
+            } catch {
+              return result
+            }
+          }
+          return result
+        }
+        return client.windows(call.sessionID, verified, signal)
       }
       return await queued(driver, () => dispatch(driver))
     } catch (error) {
@@ -386,14 +428,20 @@ export function createDesktop(
         const grant = { ...auth, resources: [app.appId], save: [app.appId] }
         await permission.assert({ ...grant, action: "desktop", metadata })
         checkCancelled(signal)
-        await platform.verify(apps, target.windowId, signal)
+        const verifiedApps = await platform.verify(apps, target.windowId, signal)
         checkCancelled(signal)
+        const verifiedApp = verifiedApps[0] ?? app
+        const windowSize = verifiedApp.windowSize ?? app.windowSize
+        const windowImage = windowSize
+          ? windowImageSize(windowSize.width, windowSize.height, (verifiedApp.dpi ?? app.dpi ?? 72) / 72)
+          : undefined
         const result = await streamManager.start({
           sessionID: call.sessionID,
           source: {
             kind: "window",
             target: { appId: app.appId, pid: app.pid, windowId: target.windowId },
             appId: app.appId, appName: app.name,
+            ...(windowImage && { windowImage }),
             verify: async verifySignal => { await platform.verify([app], target.windowId, verifySignal) },
           },
           fps: request.fps, maxWidth: request.maxWidth, maxHeight: request.maxHeight,
@@ -431,7 +479,7 @@ export function createDesktop(
       })
       editor.add({
         name: "window_state", options,
-        description: "观察指定窗口，默认只读控件树。includeScreenshot=true 可取图，搭配 includeTree=false 可只取图。每次刷新 snapshotId；truncated 时请缩小查询范围。",
+        description: "观察指定窗口，默认只读控件树并刷新 snapshotId。已有窗口视频流时，用不带截图的读取刷新令牌，再以 coordinateSpace:\"video-frame\" 传最新帧内的像素 x、y；includeScreenshot=true 仅在需要窗口截图定位或核对、且无可用视频帧时使用，搭配 includeTree=false 可只取图。truncated 时请缩小查询范围。",
         input: {
           ...z.toJSONSchema(windowInput, { target: "draft-7" }),
           anyOf: [
@@ -450,7 +498,7 @@ export function createDesktop(
       if (mac && streamManager) {
         editor.add({
           name: "stream_start", options,
-          description: "开始无音频的 H.264 实时视频流，经本机回环 WebRTC 发布到 signalingUrl/previewUrl；附带 control DataChannel 用于关键帧请求、动态码率和统计查询。指定 target 复用该应用的 desktop 授权；指定 display:\"primary\" 走 desktop_display 授权。立即返回，不创建快照；输入仍使用 window_state 的最新 snapshotId。同一会话新流会替换旧流，目标变化或会话结束时自动停止。",
+          description: "开始无音频的 H.264 实时视频流，经本机回环 WebRTC 发布到 signalingUrl/previewUrl；附带 control DataChannel 用于关键帧请求、动态码率和统计查询。指定 target 复用该应用的 desktop 授权；指定 display:\"primary\" 走 desktop_display 授权。立即返回，不创建快照；窗口流返回 coordinateSpace 映射（frame/windowImage/scale），有已连接视频流时可用最新帧内像素 x、y 加 coordinateSpace:\"video-frame\" 操作，并用无截图 window_state 刷新 snapshotId。同一会话新流会替换旧流，目标变化或会话结束时自动停止。",
           input: z.toJSONSchema(streamStartInput, { target: "draft-7" }),
           execute: (input, call) => executeStream("stream_start", input, call),
         })

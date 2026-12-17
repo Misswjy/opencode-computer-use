@@ -16,7 +16,7 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 | 需要确认什么 | 怎样观察 |
 | --- | --- |
 | 窗口焦点、控件、值、令牌 | 默认 `window_state({ target })`，不截图。`truncated:true` 且缺少目标时，用 `query`、`maxDepth`、`maxElements` 缩小范围。 |
-| 控件树无法判断的画面、像素坐标，或用户要求的窗口图 | `window_state({ target, includeScreenshot:true })` 默认同时保留控件树和令牌；仅当不再需要该快照的控件令牌时才用 `includeTree:false`。同一张图合并核对多个视觉项（如微信的聊天对象、回复内容、草稿和输入光标）。 |
+| 控件树无法判断的画面、像素坐标，或用户要求的窗口图 | 该窗口已有已连接视频流时，画面核对一律用最新视频帧（`latest.jpg`，可裁剪放大），不要为看图再调 `window_state` 截图；仅当需要 `window-image` 像素坐标或没有可用视频帧时才用 `window_state({ target, includeScreenshot:true })`（默认同时保留控件树和令牌；仅当不再需要该快照的控件令牌时才用 `includeTree:false`）。同一张图合并核对多个视觉项（如微信的聊天对象、回复内容、草稿和输入光标）。 |
 | 确实需要整个主屏 | macOS `screenshot({ mode:"foreground", display:"primary" })` 需独立授权，返回的 `desktop-image` 不能用于窗口输入。 |
 
 **观察按核对项合并，不按步骤机械截图。** 先列出当前要确认的事项（聊天对象、回复内容、草稿、光标、控件值、位置、令牌等），再选最少观察：一张图连同同一快照的控件树/令牌若能同时确认多项，就一次完成并供后续操作复用，不得拆成“确认 A 截一张、确认 B 再截一张”。同一窗口同一画面默认只截一次；已有截图已足够时直接使用（例如查看回复的图同时确认聊天对象、回复内容和输入光标）。只有现有证据不足以确认某项、画面预期会变化、需要重新定位已失效的像素目标，或用户明确要求时才新增观察或截图；操作确实改变界面后仍须回读新状态，但新的回读也应同时覆盖后续能确认的多项，而不是每一步固定配一张图。确认置前、刷新控件令牌时不截图，等待结果时不连续截图。
@@ -28,9 +28,10 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 | 操作方式 | 正确顺序 |
 | --- | --- |
 | 控件操作 | 读控件树 → 用该快照的 `elementToken` 调用 `click`、`scroll`、`type`、`key` 或 `set_value`。仅截图的快照没有控件令牌。macOS 的 `key` 发送窗口级快捷键（如 `cmd+t`、`cmd+w`）时可省略 `elementToken`，仍要传同一 `target` 和最新 `snapshotId`；不要用 `AXWindow` 令牌冒充可聚焦控件。 |
-| 像素操作 | 取窗口图 → 从图中定位 → **直接用该图的 `snapshotId` 和 `x,y` 调用 `click` 或 `scroll`**。不传 `elementToken`，坐标以 `window-image` 左上角为原点。 |
+| 像素操作（无视频流） | 取窗口图 → 从图中定位 → **直接用该图的 `snapshotId` 和 `x,y` 调用 `click` 或 `scroll`**。不传 `elementToken`，坐标以 `window-image` 左上角为原点。 |
+| 视频帧像素操作（该窗口视频流已连接） | 看最新视频帧定位 → `window_state({ target })` **不带截图**只刷新 `snapshotId`（响应里的 `videoFrame` 提示当前帧尺寸）→ 用该 `snapshotId` 调 `click` 或 `scroll`，传 `x,y, coordinateSpace:"video-frame"`。`x,y` 以 `latest.jpg` 原生像素尺寸为准（等于流元数据的 `coordinateSpace.width×height`，接收端不要用 `--max-width` 缩小后再量坐标）。插件按流元数据把坐标映射到 `window-image` 网格。 |
 
-- **定位后、点击前不要再读同一窗口。** 截图结果已含 `focused`。若中途读了控件树、列表重排或窗口尺寸变化，丢弃旧坐标；仍需像素操作时重新取图定位。禁止把旧图坐标配给新快照。
+- **定位后、点击前不要再读同一窗口。** 截图结果已含 `focused`。若中途读了控件树、列表重排或窗口尺寸变化，丢弃旧坐标；仍需 `window-image` 像素操作时重新取图定位，禁止把旧图坐标配给新快照。视频帧像素操作不同：位置来自持续更新的 `latest.jpg`，可以用随后一次无截图 `window_state` 刷新的 `snapshotId` 配 `coordinateSpace:"video-frame"`；若窗口尺寸变化后视觉位置已变，以最新帧为准。
 - 投递可能改变界面后，要基于新状态重新观察；但这次回读应合并核对本次效果与后续待确认项，并同时为下一步提供令牌或坐标，不要按步骤固定一图一次或先读一遍再重复读取。`value_readback` 只证明写入，`confirmed` 不代表已提交或发送。
 
 ## 3. 前后台操作与异常处理
@@ -49,7 +50,7 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 - **启动推流**：窗口流用 `stream_start({ target, fps?, maxWidth?, maxHeight?, bitrateKbps? })`，复用 `desktop` 应用授权；主屏流用 `stream_start({ display:"primary" })`，复用 `desktop_display` 授权。解析返回的 `streamId`、`previewUrl`、`signalingUrl` 和 `token`。
 - **立即启动接收端并保持运行**：在后台运行 `bun run stream:frames <previewUrl> --fps 2 --duration 0 --latest <latest.jpg> --json`（需要原始 H.264 时用 `bun run stream:client <previewUrl> --duration 0 --output <out.h264> --json`；也可在浏览器打开 `previewUrl` 供人查看，但模型仍应使用 `stream:frames` 写出的最新帧）。`--duration 0` 表示持续接收，直至任务结束或用户要求停止，不要使用默认的 5 秒时长；用户要求持续监控时，启动后让推流和接收端保持运行，不要提前停止。
 - **确认真正传输**：调用 `stream_status({ streamId })`，应看到 `phase:"connected"`、`peer.connected:true`、`peer.connectionState:"connected"`、`peer.controlState:"open"`、`framesSent` 持续增长且 `bytesSent > 0`；接收端 `--json` 输出应有 `ready` 与递增的 `frame` 事件。仅有 `framesCaptured` 增长或 `phase:"waiting"` 不算成功。使用 `read` 读取 `latest.jpg` 确认能拿到最新画面。
-- **画面用途**：视频流仅含 H.264 视频轨（默认 15 fps、最大 1280×720），没有音频轨；只负责持续观察，不创建 `snapshotId`。点击、输入等操作仍按第 1、2 节通过 `window_state` 获取最新快照；判断画面用 `latest.jpg`，不要靠反复截图监控。
+- **画面与坐标用途**：视频流仅含 H.264 视频轨（默认 15 fps、最大 1280×720），没有音频轨；不创建 `snapshotId`，但窗口流在 `stream_start`/`stream_status` 及 `control` 的 `ready` 消息中返回 `coordinateSpace`（`frame:"video-frame"`、帧宽高 `width/height`、窗口图像网格 `windowImage`、缩放 `scale`）。视频流连接后，判断画面用 `latest.jpg`；点击、滚动等像素操作可用最新帧坐标 `x,y,coordinateSpace:"video-frame"` 配一次无截图 `window_state` 刷新的 `snapshotId`，**不再需要窗口截图**；输入文字、按键等仍用该 `snapshotId` 对应的控件令牌。主屏流不能用于窗口输入。不要靠反复截图监控。
 - **生命周期与停止**：同一会话再次 `stream_start` 会替换旧流；流停止、失败、目标更换、应用变为敏感应用或会话结束时自动清理采集进程和本地端口。**当前插件监听 `session.idle`，助手一轮回复结束时会调用 `endSession` 停止视频流，因此视频流只在一轮对话内保持；需要跨多轮持续推流时必须先调整插件清理策略，不能只靠等待或反复检查 `stream_status`。** 任务结束或用户要求停止时，停止后台接收端并调用 `stream_stop({ streamId? })` 或 `stream_stop({})`。
 - 可传 `adaptiveBitrate:true` 开启自动码率；对端建立 WebRTC 后可通过 `control` DataChannel 发送 `request_keyframe`、`set_bitrate`、`ping`、`get_stats`，服务端推送 `ready` 与 `frame` 元数据事件。控制通道不替代桌面输入授权，也不执行键鼠动作。主屏流可能包含其他应用；目标窗口不可见、身份变化或应用为敏感应用时会停止流。不要循环轮询 `stream_status` 等待画面，也不要绕过停止或权限提示。
 
@@ -57,7 +58,7 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 
 macOS 微信使用 `com.tencent.xinWeChat`。优先用编辑控件；仅微信未暴露编辑控件时可用下列 `AXWindow` 逐字输入方式。其他应用缺少可用控件时，说明卡在哪一步，请用户协助定位或输入。
 
-1. **定位聊天。** 已在目标聊天就不再点击联系人。先在 `windows` 中确认选择的是可见的主窗口（标题为“微信”且 `visible:true`），不要操作隐藏窗口。需要切换时，用联系人列表截图直接点击目标。搜索结果是独立弹窗时，搜索后重新调用 `windows`，对该弹窗取最新快照并用后台点击结果，不要反复截主窗口。若仍需确认聊天对象、已有草稿或光标，用一张聊天窗口图合并核对；需要点击输入框时直接用这张图的快照。`key` 被拒时检查是否需要最新控件令牌或焦点，不要盲目反复回车。
-2. **输入文字。** `focused:true` 只证明窗口在前台，输入光标是否存在以窗口图为准。若已有截图（例如查看对方回复时截的图）已同时显示目标聊天和输入框光标，直接复用该截图的 `snapshotId` 与同快照控件树中的 `AXWindow` 令牌输入，不要再次点击输入框或重截光标确认图。只有没有可见光标时，才用该截图的 `snapshotId` 点击输入框，并截一张图确认光标；仍不能确认时停止并请用户点击输入框。取 `AXWindow` 的 `elementToken` 时优先使用带截图的同一快照；该快照没有控件令牌时，再调用一次无截图控件树读取，不要重复截图。确认后调用 `type({ target, snapshotId, elementToken, mode:"foreground", method:"unicode", text })`。不使用剪贴板，不按回车。`posted` 只表示已投递字符数。遇到 `target_focus_unconfirmed` 立即停止，请用户点击输入框后再核对，不要重复截图或重试。
-3. **核对草稿。** 控件树无法回读时，用一张图同时核对聊天标题和完整草稿。与原有草稿对比，避免把旧文字当作本次结果。只要求输入或测试时到此停止；对象或内容不符时不要发送。
-4. **核对发送结果。** 仅在用户要求发送且已核对草稿时提交一次。若用发送按钮，直接用核对草稿的截图定位；若用 `key`，提交回车使用窗口级按键，省略 `elementToken`，只传最新 `target` 和 `snapshotId`（即使传了 `AXWindow` 令牌也会按窗口级按键处理）。界面更新后核对新增的己方消息气泡，必要时截图一次；已有同文气泡不能证明本次发送成功。
+1. **定位聊天。** 已在目标聊天就不再点击联系人。先在 `windows` 中确认选择的是可见的主窗口（标题为“微信”且 `visible:true`），不要操作隐藏窗口。主窗口视频流已连接时，直接用最新视频帧定位联系人或输入框，点击时用无截图 `window_state` 刷新 `snapshotId` 并传 `coordinateSpace:"video-frame"`，不要为点击再截窗口图。没有可用视频流时才用一张联系人列表/聊天窗口截图点击目标。搜索结果是独立弹窗时，搜索后重新调用 `windows`，对该弹窗取最新快照并用后台点击结果，不要反复截主窗口。若仍需确认聊天对象、已有草稿或光标，优先用最新视频帧（可裁剪放大）合并核对；`key` 被拒时检查是否需要最新控件令牌或焦点，不要盲目反复回车。
+2. **输入文字。** `focused:true` 只证明窗口在前台，输入光标是否存在以最新视频帧（或已有窗口截图）为准，不要为确认光标新截一张图。若已有帧/截图已同时显示目标聊天和输入框光标，直接复用无截图 `window_state` 刷新后的 `snapshotId` 与控件树中的 `AXWindow` 令牌输入。只有没有可见光标时，才用最新帧（或截图）坐标配 `coordinateSpace:"video-frame"`（或对应截图的 `snapshotId`）点击输入框，再用下一张最新视频帧确认光标；仍不能确认时停止并请用户点击输入框。`AXWindow` 的 `elementToken` 取自最新无截图控件树读取（它同时刷新 `snapshotId`），不要重复截图。确认后调用 `type({ target, snapshotId, elementToken, mode:"foreground", method:"unicode", text })`。不使用剪贴板，不按回车。`posted` 只表示已投递字符数。遇到 `target_focus_unconfirmed` 立即停止，请用户点击输入框后再核对，不要重复截图或重试。
+3. **核对草稿。** 控件树无法回读时，用最新视频帧（可裁剪放大）或已有截图同时核对聊天标题和完整草稿，不要为核对草稿新增窗口截图。与原有草稿对比，避免把旧文字当作本次结果。只要求输入或测试时到此停止；对象或内容不符时不要发送。
+4. **核对发送结果。** 仅在用户要求发送且已核对草稿时提交一次。用最新无截图 `window_state` 的 `snapshotId` 发送窗口级回车（省略 `elementToken`，即使传了 `AXWindow` 令牌也会按窗口级按键处理）；若用发送按钮，用已有帧/截图或最新帧配 `video-frame` 坐标点击。界面更新后用最新视频帧核对新增的己方消息气泡；已有同文气泡不能证明本次发送成功。只有没有可用视频流或画面不足以判断时才补一张窗口截图。

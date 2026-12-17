@@ -16,6 +16,9 @@ export type CaptureConfig = {
   fps: number
   bitrateKbps?: number
   profileLevelId?: string
+  sourceWidth?: number
+  sourceHeight?: number
+  pointPixelScale?: number
 }
 
 export type CaptureMessage =
@@ -48,6 +51,8 @@ export type StreamSource =
       target: StreamTarget
       appId: string
       appName: string
+      /** 与 window_state 的 window-image 像素网格一致，用于把视频帧坐标换算为输入坐标。 */
+      windowImage?: { width: number; height: number }
       verify?: (signal: AbortSignal) => Promise<void>
     }
   | { kind: "display"; display: "primary" }
@@ -74,6 +79,14 @@ export type StreamStats = {
   droppedBeforeKeyframe: number
 }
 
+export type StreamCoordinateSpace = {
+  frame: "video-frame"
+  width: number
+  height: number
+  windowImage: { width: number; height: number }
+  scale: { x: number; y: number }
+}
+
 export type StreamPublic = {
   streamId: string
   phase: StreamPhase
@@ -84,6 +97,7 @@ export type StreamPublic = {
   audio: false
   width?: number
   height?: number
+  coordinateSpace?: StreamCoordinateSpace
   fps: number
   bitrateKbps: number
   adaptiveBitrate: boolean
@@ -146,6 +160,7 @@ type StreamRecord = {
   error?: CaptureError
   width?: number
   height?: number
+  windowImage?: { width: number; height: number }
   profileLevelId?: string
   params?: Buffer[]
   basePtsUs?: bigint
@@ -219,6 +234,9 @@ export function createCaptureParser(
             config: {
               codec: "h264", width: data.width, height: data.height, fps: Number(data.fps) || 15,
               bitrateKbps: Number(data.bitrateKbps) || undefined, profileLevelId: data.profileLevelId,
+              ...(Number.isFinite(data.sourceWidth) && { sourceWidth: Number(data.sourceWidth) }),
+              ...(Number.isFinite(data.sourceHeight) && { sourceHeight: Number(data.sourceHeight) }),
+              ...(Number.isFinite(data.pointPixelScale) && { pointPixelScale: Number(data.pointPixelScale) }),
             },
           })
         } else if (type === 2) {
@@ -352,6 +370,7 @@ export class StreamManager {
     }
     const record: StreamRecord = {
       id, sessionID: input.sessionID, source: input.source, options, token,
+      windowImage: input.source.kind === "window" ? input.source.windowImage : undefined,
       adaptiveBitrate: Boolean(input.adaptiveBitrate), maxBitrateKbps: options.bitrateKbps,
       phase: "starting", createdAt: new Date().toISOString(), port: 0,
       stats: {
@@ -439,6 +458,19 @@ export class StreamManager {
       await this.finish(record, "failed", failure.message, { code: failure.code, reason: failure.message })
       this.records.delete(id)
       throw failure
+    }
+  }
+
+  /** 当前会话里绑定到指定窗口的最新活跃视频流，供 video-frame 像素操作换算坐标。 */
+  activeWindowStream(sessionID: string, target: { pid: number; windowId: string }) {
+    const record = [...this.records.values()].find(item =>
+      item.sessionID === sessionID && !item.terminal && item.source.kind === "window" &&
+      item.source.target.pid === target.pid && item.source.target.windowId === target.windowId)
+    if (!record) return
+    return {
+      streamId: record.id, phase: record.phase, width: record.width, height: record.height,
+      connected: Boolean(record.peer?.connected), framesSent: record.stats.framesSent,
+      coordinateSpace: this.coordinateSpace(record),
     }
   }
 
@@ -684,6 +716,7 @@ export class StreamManager {
             : { kind: "display", display: "primary" },
           width: record.width,
           height: record.height,
+          ...(this.coordinateSpace(record) && { coordinateSpace: this.coordinateSpace(record) }),
           fps: record.options.fps,
           bitrateKbps: record.options.bitrateKbps,
           adaptiveBitrate: record.adaptiveBitrate,
@@ -867,6 +900,7 @@ export class StreamManager {
       audio: false,
       width: record.width,
       height: record.height,
+      ...(this.coordinateSpace(record) && { coordinateSpace: this.coordinateSpace(record) }),
       fps: record.options.fps,
       bitrateKbps: record.options.bitrateKbps,
       adaptiveBitrate: record.adaptiveBitrate,
@@ -885,6 +919,15 @@ export class StreamManager {
       },
       throughput: this.throughput(record),
       stats: { ...record.stats },
+    }
+  }
+
+  private coordinateSpace(record: StreamRecord): StreamCoordinateSpace | undefined {
+    if (!record.width || !record.height || !record.windowImage) return
+    return {
+      frame: "video-frame", width: record.width, height: record.height,
+      windowImage: { ...record.windowImage },
+      scale: { x: record.windowImage.width / record.width, y: record.windowImage.height / record.height },
     }
   }
 
