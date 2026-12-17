@@ -1,6 +1,6 @@
 # 实时 Agent Runtime 设计方案（插件内闭环）
 
-**状态：第一版 MVP 已在插件内实现。** 仅 macOS、仅单窗口、仅后台操作；提供 OpenAI 兼容图像输入模型适配器与 `desktop_realtime_run`、`desktop_realtime_status`、`desktop_realtime_stop` 三个工具。实现说明与后续扩展仍以本文档为基线。
+**状态：第一版 MVP 已在插件内实现。** 仅 macOS、仅单窗口、仅后台操作；提供 OpenAI 兼容图像输入模型适配器与 `desktop_realtime_run`、`desktop_realtime_status`、`desktop_realtime_stop` 三个工具。已实现画面去重（画面未变化时不重复向模型附图片）与动态降帧（按画面变化和模型延迟调整送模频率与 `FrameBridge` 解码帧率）。实现说明与后续扩展仍以本文档为基线。
 
 目标：在 `opencode-computer-use` 插件内增加一个由单次工具调用承载的实时观察—决策—操作—验证闭环，让模型可以持续看窗口画面并操作，接近 “freefall” 式体验。现有按需截图、视频流和 `video-frame` 坐标输入能力保持不变，作为底层设施复用。
 
@@ -257,5 +257,5 @@ realtime_run 调用
 2. **原生视频/实时 API**：当前方案用周期性 JPEG 帧；若后续改用 provider 原生视频流，只替换 `ModelAdapter`，不改 Runtime。
 3. **权限交互**：一次性授权在 OpenCode 当前权限提示体系中的呈现方式需要确认（按 `realtime_run` 工具动作还是合并进 `desktop`/`desktop_foreground` 授权）。
 4. **安全边界**：自动操作涉及发送消息、提交表单等不可逆动作，第一版是否默认禁止发送类操作，或要求任务 prompt 明确包含“允许发送”才放行？
-5. **上下文与成本**：每步传帧的成本较高，需要帧去重（画面未变化时不重复送模）、动态降帧、必要时只传最新帧。
+5. **上下文与成本**：每步传帧的成本较高，需要帧去重（画面未变化时不重复送模）、动态降帧、必要时只传最新帧。**已实现：** 运行时始终只保留最新 1 帧；`src/realtime/dedupe.ts` 用 32×32 灰度缩略图差异（解码失败回退 JPEG 字节哈希）判定画面是否变化，未变化时先等待变化帧，仍无变化则以省略图片的文本决策请求送模；`AdaptiveFrameRate` 按画面变化与模型延迟动态调整送模间隔并调用 `FrameBridge.setFps` 调整解码输出速率。阈值、等待时长、上下限及开关见 `RealtimeOptions`。
 6. **前台模式**：后台像素点击在某些应用（如 Electron）不可用；第一版仅支持后台，遇到无法后台操作的应用应停止并如实返回，不自动切前台。

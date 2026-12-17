@@ -9,6 +9,7 @@ import { DesktopError } from "../src/errors"
 import type { JpegFrame } from "../src/frame-bridge"
 import type { App } from "../src/helper"
 import { InvalidRealtimeAction, parseRealtimeAction } from "../src/realtime/actions"
+import { AdaptiveFrameRate, compareFrameSignatures, fingerprintFrame } from "../src/realtime/dedupe"
 import { createRealtimeFrameSource } from "../src/realtime/frames"
 import { RealtimeRuntime } from "../src/realtime/loop"
 import { resolveModelAdapter } from "../src/realtime/model"
@@ -50,14 +51,15 @@ function data(result: Result) {
   return JSON.parse(typeof content === "string" ? content : (content[0] as { text: string }).text)
 }
 
-function makeFrame(seq: number): JpegFrame {
+function makeFrame(seq: number, identical = false): JpegFrame {
   return {
     seq, sourceSeq: seq, keyframe: seq === 1, width: 1280, height: 720,
-    capturedAt: new Date().toISOString(), data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    capturedAt: new Date().toISOString(),
+    data: Buffer.from([0xff, 0xd8, identical ? 0 : seq & 0xff, 0xff, 0xd9]),
   }
 }
 
-function fakeFrames(log: string[], delayMs = 5): RealtimeFrameSourceFactory {
+function fakeFrames(log: string[], delayMs = 5, identical = false): RealtimeFrameSourceFactory {
   return async () => {
     let seq = 0
     let latest: JpegFrame | undefined
@@ -80,7 +82,7 @@ function fakeFrames(log: string[], delayMs = 5): RealtimeFrameSourceFactory {
     const emit = () => {
       if (closed) return
       seq++
-      latest = makeFrame(seq)
+      latest = makeFrame(seq, identical)
       for (const waiter of [...waiters]) {
         if (latest.seq > waiter.afterSeq) {
           settle(waiter)
@@ -121,6 +123,9 @@ function fakeFrames(log: string[], delayMs = 5): RealtimeFrameSourceFactory {
           waiters.add(waiter)
           schedule()
         })
+      },
+      setFps(fps) {
+        log.push(`frames:fps:${fps}`)
       },
       async close() {
         if (closed) return
@@ -214,7 +219,18 @@ function fixture(options: {
   const streams = fakeStreams()
   const framesLog: string[] = []
   const decisions = [...(options.decisions ?? [])]
-  const modelInputs: Array<{ recentActions: unknown[]; feedback?: string; frame: { width: number; height: number } }> = []
+  const modelInputs: Array<{
+    recentActions: unknown[]
+    feedback?: string
+    frame: {
+      width: number
+      height: number
+      data?: Buffer
+      changed?: boolean
+      omitted?: boolean
+      diff?: number
+    }
+  }> = []
   const modelAdapter: ModelAdapter = {
     async decide(input, signal) {
       modelInputs.push(input)
@@ -230,6 +246,7 @@ function fixture(options: {
     frameSourceFactory: fakeFrames(framesLog),
     firstFrameTimeoutMs: 1000,
     verificationFrameTimeoutMs: 200,
+    dynamicFps: false,
     ...options.realtime,
   }
   const desktop = createDesktop(
@@ -246,6 +263,44 @@ function fixture(options: {
     windowStateInputs, framesLog, modelInputs, callTool,
   }
 }
+
+test("frame fingerprint dedupes identical images and detects visible changes", async () => {
+  const { default: sharp } = await import("sharp")
+  const image = (r: number, g: number, b: number) =>
+    sharp({ create: { width: 64, height: 36, channels: 3, background: { r, g, b } } }).jpeg().toBuffer()
+  const red = await image(255, 0, 0)
+  const redAgain = await image(255, 0, 0)
+  const blue = await image(0, 0, 255)
+  const first = await fingerprintFrame({ data: red, width: 64, height: 36 })
+  const same = await fingerprintFrame({ data: redAgain, width: 64, height: 36 })
+  const different = await fingerprintFrame({ data: blue, width: 64, height: 36 })
+  expect(compareFrameSignatures(first, same)).toMatchObject({ changed: false, diff: 0 })
+  expect(compareFrameSignatures(first, different).changed).toBe(true)
+  expect(compareFrameSignatures(first, different).diff).toBeGreaterThan(0.1)
+  // 无法解码的测试假帧退化为字节哈希比较。
+  const a = await fingerprintFrame({ data: Buffer.from([1, 2]), width: 2, height: 2 })
+  const b = await fingerprintFrame({ data: Buffer.from([1, 3]), width: 2, height: 2 })
+  expect(compareFrameSignatures(a, a).changed).toBe(false)
+  expect(compareFrameSignatures(a, b).changed).toBe(true)
+})
+
+test("AdaptiveFrameRate lowers on static frames and recovers on fast changing frames", () => {
+  let now = 0
+  const rate = new AdaptiveFrameRate(2, 0.5, () => now)
+  expect(rate.fps).toBe(2)
+  expect(rate.remainingDelay(0, 0)).toBe(0)
+  now = 350
+  expect(rate.remainingDelay(100)).toBe(250)
+  expect(rate.observe(false, 50)).toBeCloseTo(1.5)
+  expect(rate.observe(false, 50)).toBeCloseTo(1.125)
+  expect(rate.observe(false, 50)).toBeCloseTo(0.84375)
+  expect(rate.observe(false, 50)).toBeCloseTo(0.6328125)
+  expect(rate.observe(false, 50)).toBe(0.5)
+  expect(rate.observe(true, 100)).toBeCloseTo(0.625)
+  for (let index = 0; index < 20; index++) rate.observe(true, 100)
+  expect(rate.fps).toBe(2)
+  expect(rate.observe(true, 5000)).toBeCloseTo(1.7)
+})
 
 test("parseRealtimeAction validates the whitelist, bounds, unknown fields and wait limit", () => {
   expect(parseRealtimeAction('{"action":"click","x":10,"y":20,"thought":"ok"}', { width: 100, height: 100 }))
@@ -302,7 +357,10 @@ test("realtime_run clicks video-frame coordinates, types, and uses fresh screens
   expect(JSON.parse(typeJson)).toMatchObject({ text: "你好", literal: true })
 
   expect(f.modelInputs[0]!.frame.width).toBe(1280)
+  expect(f.modelInputs[0]!.frame.omitted).toBeUndefined()
+  expect(f.modelInputs[0]!.frame.data).toBeDefined()
   expect(f.modelInputs[1]!.recentActions[0]).toMatchObject({ action: "click", result: "unverifiable" })
+  expect(f.modelInputs[1]!.frame.omitted).toBeUndefined()
   expect(f.streams.started).toHaveLength(1)
   expect(f.streams.stopped).toEqual(["stream-1"])
   expect(f.framesLog).toContain("frames:close")
@@ -312,6 +370,35 @@ test("realtime_run clicks video-frame coordinates, types, and uses fresh screens
     runId: result.runId, phase: "finished", status: "done", steps: 2,
     stopReason: "done", modelConnected: true,
   })
+  await f.desktop.dispose()
+})
+
+test("unchanged frames are omitted from repeated model images and dynamic fps downshifts", async () => {
+  const frameLog: string[] = []
+  const f = fixture({
+    decisions: [
+      { action: "click", x: 10, y: 20 },
+      { action: "done", summary: "画面未变化" },
+    ],
+    realtime: {
+      frameDedupe: true,
+      dynamicFps: true,
+      unchangedWaitMs: 25,
+      verificationFrameTimeoutMs: 100,
+      frameSourceFactory: fakeFrames(frameLog, 5, true),
+    },
+  })
+  const result = data(await f.call("realtime_run", {
+    target, goal: "检测重复帧", model, fps: 10, timeoutMs: 5000,
+  }))
+  expect(result).toMatchObject({ status: "done", summary: "画面未变化" })
+  expect(f.modelInputs).toHaveLength(2)
+  expect(f.modelInputs[0]!.frame).toMatchObject({ changed: true })
+  expect(f.modelInputs[0]!.frame.data).toBeDefined()
+  expect(f.modelInputs[1]!.frame).toMatchObject({ changed: false, omitted: true })
+  expect(f.modelInputs[1]!.frame.data).toBeUndefined()
+  expect(frameLog.some(entry => entry.startsWith("frames:fps:"))).toBe(true)
+  expect(frameLog).toContain("frames:close")
   await f.desktop.dispose()
 })
 
@@ -532,6 +619,43 @@ test("OpenAI-compatible adapter sends the latest JPEG frame and reads JSON conte
     const content = received?.body.messages[1]?.content ?? []
     const image = content.find(part => part.type === "image_url")
     expect(image?.image_url?.url).toBe("data:image/jpeg;base64,AQID")
+  } finally {
+    await server.stop(true)
+  }
+})
+
+test("OpenAI-compatible adapter omits image content when the frame is marked omitted", async () => {
+  let body: { messages: Array<{ content: unknown }> } | undefined
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      body = await request.json() as never
+      return Response.json({ choices: [{ message: { content: '{"action":"wait","ms":100}' } }] })
+    },
+  })
+  try {
+    const adapter = resolveModelAdapter(
+      { providerID: "openai", modelID: "gpt-4.1-mini" },
+      { baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "secret", env: {} },
+    )
+    const output = await adapter.decide({
+      goal: "继续观察",
+      step: 1,
+      maxSteps: 3,
+      remainingMs: 1000,
+      target,
+      frame: {
+        width: 10, height: 10, seq: 4, capturedAt: "now", mime: "image/jpeg",
+        changed: false, omitted: true, diff: 0,
+      },
+      recentActions: [],
+      controls: [],
+    }, new AbortController().signal)
+    expect(output).toContain('"action":"wait"')
+    expect(typeof body?.messages[1]?.content).toBe("string")
+    expect(JSON.stringify(body)).not.toContain("image_url")
+    expect(JSON.stringify(body)).toContain("未重复附上图片")
   } finally {
     await server.stop(true)
   }

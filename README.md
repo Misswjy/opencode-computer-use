@@ -126,6 +126,8 @@ WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`�
 
 第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序从插件选项与环境变量读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`，以及 `OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`、`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。实时循环遇到 `target_focus_unconfirmed`、`target_changed`、`window_not_visible`、敏感应用、流/解码失败、模型错误、连续两次动作失败或非法动作重试仍失败时立即停止并如实返回；第一版仅支持后台操作。
 
+为降低视觉模型成本，运行时每步只保留最新一帧 JPEG，并用 32×32 灰度缩略图差异（默认阈值 `0.01`，无法解码时回退 JPEG 字节哈希）做帧去重：画面未变化时先等待最多 `realtime.unchangedWaitMs`（默认 1200ms）的新变化帧；仍无变化则不重复向模型附图片，只发送文本状态与最近动作结果。动态帧率默认开启，画面静止或模型延迟升高时逐步降低送模频率并同步调整 `FrameBridge` 解码输出帧率（下限默认 0.5 fps），画面恢复变化且响应较快时逐步回升到请求的 `fps` 上限；可用插件选项 `realtime.frameDedupe:false`、`realtime.dynamicFps:false` 或对应阈值/等待时间选项调整。
+
 `src/stream-client.ts` 提供可复用的 WebRTC 订阅客户端（H.264 RTP 重组为 Annex B 访问单元、控制通道 API、帧事件与状态）；仓库附带本机 CLI：
 
 ```sh
@@ -213,7 +215,7 @@ bun run test:background
 
 `bun test` 会运行流协议解析、WebRTC loopback、权限和生命周期单元测试，以及实时 Agent Runtime 的假模型闭环、非法动作重试、停止/超时清理、坐标映射与无截图断言；不会启动真实窗口；真实屏幕采集需要本机屏幕录制权限。当前 Windows 实测结果和限制见[重写方案](./docs/rewrite-plan.md#可复现验收与-p2-限制2026-12-15)。
 
-`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。`src/realtime/` 承载实时 Agent Runtime：`frames.ts` 进程内最新帧源、`model.ts` 模型适配器、`actions.ts` 动作解析与白名单、`loop.ts` 运行循环与 RunStore、`types.ts` 共享类型。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制红蓝光和文字提示。构建产物位于 `bin/`。
+`index.ts` 负责插件生命周期，`src/desktop.ts` 负责工具契约、授权和队列，`src/driver.ts` 负责 SDK、图像与快照，`src/actions.ts` 负责动作参数和结果映射，`src/stream.ts` 负责无音频 WebRTC 视频流、会话生命周期和发送统计，`src/stream-client.ts` 负责消费端订阅与控制通道，`src/frame-bridge.ts` 负责把视频帧解码为限速 JPEG 最新帧。`src/realtime/` 承载实时 Agent Runtime：`frames.ts` 进程内最新帧源、`dedupe.ts` 画面指纹去重与动态帧率、`model.ts` 模型适配器、`actions.ts` 动作解析与白名单、`loop.ts` 运行循环与 RunStore、`types.ts` 共享类型。平台 helper 核对身份、窗口尺寸及权限；macOS 还核对焦点、处理微信逐字输入和 ScreenCaptureKit/VideoToolbox 视频流，配合 `src/activity.ts` 绘制红蓝光和文字提示。构建产物位于 `bin/`。
 
 历史实验：[macOS 后台操作](./docs/background-computer-use.md) · [Cua Driver 对照](./docs/cua-driver-macos.md) · [桌面提示设计](./docs/activity-glow.md)
 

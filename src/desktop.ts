@@ -807,7 +807,7 @@ export function createDesktop(
       if (mac && realtimeRuntime) {
         editor.add({
           name: "realtime_run", options,
-          description: "仅 macOS。在单次工具调用内对指定窗口建立实时观察—模型决策—后台操作—验证闭环，直到模型 done、用户取消、超时、达到步数上限或连续失败。开始时一次性申请该窗口的 desktop 应用授权，后续动作不逐次询问；动作仍经过白名单、坐标边界与无截图 window_state 刷新 snapshotId，像素坐标使用 video-frame。默认最多 30 步、120 秒、2 fps；仅后台操作，不切换窗口、不执行任意脚本。返回 runId、status、steps、summary、lastFrameSeq、stopReason 与动作日志。",
+          description: "仅 macOS。在单次工具调用内对指定窗口建立实时观察—模型决策—后台操作—验证闭环，直到模型 done、用户取消、超时、达到步数上限或连续失败。开始时一次性申请该窗口的 desktop 应用授权，后续动作不逐次询问；动作仍经过白名单、坐标边界与无截图 window_state 刷新 snapshotId，像素坐标使用 video-frame。默认最多 30 步、120 秒、2 fps，并启用画面去重与动态降帧（画面未变化时不重复附图片，静止或模型变慢时自动降低送模与解码帧率）；仅后台操作，不切换窗口、不执行任意脚本。返回 runId、status、steps、summary、lastFrameSeq、stopReason 与动作日志。",
           input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
           execute: (input, call) => executeRealtime("realtime_run", input, call),
         })

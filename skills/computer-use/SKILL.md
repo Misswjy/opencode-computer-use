@@ -60,7 +60,7 @@ description: 使用 OpenCode computer-use 插件按应用授权观察和操作�
 
 - `realtime_run({ target, goal, model: { providerID, modelID }, fps?, maxSteps?, timeoutMs? })`：复用 `desktop` 应用授权，开始时一次性申请并绑定当前会话、目标窗口与 `runId`；运行过程中不再逐步弹权限询问。仅支持单窗口后台操作，默认 2 fps、30 步、120 秒。
 - 模型只能输出一个严格 JSON 动作：`click`（`x,y`，视频帧像素）、`scroll`（`x,y,direction,by`）、`type`（`text, elementToken?`）、`key`（`combo, elementToken?`）、`wait`（`ms`，最多 2000）或 `done`（`summary`）。不允许未知字段、Markdown 或越界坐标；非法输出会被拒绝并让模型重试一次，不执行输入。
-- 每步动作前由 Runtime 自动调用**不带截图**的 `window_state` 刷新 `snapshotId` 与控件令牌，像素动作传 `coordinateSpace:"video-frame"` 并由现有 Driver 映射到窗口图像网格。模型上下文只包含最新一帧、最近动作摘要与裁剪后的控件树，不会堆叠全部历史帧。
+- 每步动作前由 Runtime 自动调用**不带截图**的 `window_state` 刷新 `snapshotId` 与控件令牌，像素动作传 `coordinateSpace:"video-frame"` 并由现有 Driver 映射到窗口图像网格。模型上下文只包含最新一帧、最近动作摘要与裁剪后的控件树，不会堆叠全部历史帧。默认启用画面去重与动态降帧：画面未变化时等待变化，仍无变化则不重复向模型附图片（`frame.omitted:true`）；静止或模型变慢时自动降低送模与解码帧率，无需也不应在提示词里手动绕过。
 - 仅当用户明确要求自动完成目标任务时才调用；不要把发送消息、提交表单等不可逆操作写进 `goal`，除非用户明确要求发送。遇到敏感应用、窗口变化、连续失败、超时或非法动作重试失败会停止并返回 `failed`，不要自动重启或改用隐式键鼠。
 - `realtime_status({ runId? })` 查看阶段、步数、最近动作、帧序号与停止原因；`realtime_stop({ runId? })` 立即停止指定运行或当前会话全部活跃运行，释放窗口流、ffmpeg 帧解码与模型请求。工具调用取消、会话结束或插件卸载也会清理资源。
 - 第一版模型适配为 OpenAI 兼容图像输入接口，凭证来自环境变量/插件选项（如 `OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY` 或 provider 环境变量），不要自行读取或打印密钥。

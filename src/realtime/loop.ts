@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto"
 import type { JpegFrame } from "../frame-bridge"
 import { DesktopError } from "../errors"
 import { actionLogEntry, InvalidRealtimeAction, parseRealtimeAction, trimControls } from "./actions"
+import {
+  AdaptiveFrameRate, compareFrameSignatures, fingerprintFrame, type FrameSignature,
+} from "./dedupe"
 import { createRealtimeFrameSource } from "./frames"
 import { resolveModelAdapter } from "./model"
 import type {
@@ -97,6 +100,22 @@ function parseErrorCode(error: unknown) {
   return { code: "realtime_error", reason: String(error) }
 }
 
+function waitDelay(ms: number, signal: AbortSignal) {
+  if (ms <= 0) return Promise.resolve()
+  if (signal.aborted) return Promise.reject(new DesktopError("cancelled", "实时操作已取消。"))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DesktopError("cancelled", "实时操作已取消。"))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
 /** 单次工具调用内的实时观察—决策—操作—验证循环与运行状态管理。 */
 export class RealtimeRuntime {
   readonly store: RealtimeRunStore
@@ -150,6 +169,22 @@ export class RealtimeRuntime {
     const maxConsecutiveFailures = this.options.maxConsecutiveFailures ?? 2
     const verificationTimeoutMs = this.options.verificationFrameTimeoutMs ?? 2000
     const firstFrameTimeoutMs = this.options.firstFrameTimeoutMs ?? 15_000
+    const dedupeEnabled = this.options.frameDedupe !== false
+    const frameDiffThreshold = this.options.frameDiffThreshold ?? 0.01
+    const unchangedWaitMs = this.options.unchangedWaitMs ?? 1200
+    const dynamicFps = this.options.dynamicFps !== false
+    const adaptive = new AdaptiveFrameRate(fps, this.options.minDynamicFps)
+    let appliedFps = adaptive.fps
+    let lastDecisionAt = 0
+    let lastSentSignature: FrameSignature | undefined
+    let signedSeq = -1
+    let currentSignature: FrameSignature | undefined
+    const signatureFor = async (frame: JpegFrame) => {
+      if (currentSignature && signedSeq === frame.seq) return currentSignature
+      currentSignature = await fingerprintFrame(frame)
+      signedSeq = frame.seq
+      return currentSignature
+    }
     const controller = new AbortController()
     let stopKind: StopKind | undefined
     const actions: RealtimeActionLogEntry[] = []
@@ -233,7 +268,7 @@ export class RealtimeRuntime {
           previewUrl: session.stream.previewUrl,
           signalingUrl: session.stream.signalingUrl,
           token: session.stream.token,
-          fps,
+          fps: adaptive.fps,
           signal: controller.signal,
         })
 
@@ -257,10 +292,53 @@ export class RealtimeRuntime {
             finalReason = "maxSteps"
             break
           }
+          if (dynamicFps) await waitDelay(adaptive.remainingDelay(lastDecisionAt), controller.signal)
           const latest = frames.latest() ?? currentFrame
           if (latest.seq > currentFrame.seq) currentFrame = latest
           lastFrameSeq = Math.max(lastFrameSeq, currentFrame.seq)
           setRecord({ lastFrameSeq, steps })
+
+          let frameChanged = true
+          let omitFrame = false
+          let frameDiff = 0
+          if (dedupeEnabled) {
+            const signature = await signatureFor(currentFrame)
+            if (lastSentSignature) {
+              let comparison = compareFrameSignatures(lastSentSignature, signature, frameDiffThreshold)
+              frameDiff = comparison.diff
+              if (!comparison.changed) {
+                const deadline = Date.now() + Math.max(0, unchangedWaitMs)
+                for (;;) {
+                  const remaining = deadline - Date.now()
+                  if (remaining <= 0) break
+                  if (controller.signal.aborted)
+                    throw new DesktopError(stopKind ?? "cancelled", "实时运行已停止。")
+                  let nextFrame: JpegFrame
+                  try {
+                    nextFrame = await frames.waitForNext(currentFrame.seq, remaining, controller.signal)
+                  } catch (error) {
+                    if (controller.signal.aborted) throw error
+                    if (error instanceof DesktopError && error.code === "frame_timeout") break
+                    throw error
+                  }
+                  currentFrame = nextFrame
+                  lastFrameSeq = Math.max(lastFrameSeq, nextFrame.seq)
+                  setRecord({ lastFrameSeq })
+                  comparison = compareFrameSignatures(
+                    lastSentSignature, await signatureFor(currentFrame), frameDiffThreshold,
+                  )
+                  frameDiff = comparison.diff
+                  if (comparison.changed) break
+                }
+                if (comparison.changed) frameChanged = true
+                else {
+                  frameChanged = false
+                  omitFrame = true
+                }
+              }
+            }
+            if (!omitFrame) lastSentSignature = await signatureFor(currentFrame)
+          }
 
           const observation = await session.observe(controller.signal)
           let action: RealtimeAction | undefined
@@ -274,21 +352,35 @@ export class RealtimeRuntime {
               target: input.target,
               ...(session.appName && { appName: session.appName }),
               frame: {
-                data: currentFrame.data,
+                ...(!omitFrame && { data: currentFrame.data }),
                 width: currentFrame.width,
                 height: currentFrame.height,
                 seq: currentFrame.seq,
                 capturedAt: currentFrame.capturedAt,
                 mime: "image/jpeg" as const,
+                ...(dedupeEnabled && {
+                  changed: frameChanged,
+                  diff: frameDiff,
+                  ...(omitFrame && { omitted: true }),
+                }),
               },
               recentActions: actions.slice(-8).map(item => ({ ...item })),
               controls: trimControls(observation.controls),
               ...(feedback && { feedback }),
             }
             let raw: unknown
+            const decisionStartedAt = Date.now()
+            lastDecisionAt = decisionStartedAt
             try {
               raw = await adapter.decide(decisionInput, controller.signal)
               setRecord({ modelConnected: true })
+              if (dynamicFps) {
+                const nextFps = adaptive.observe(frameChanged && !omitFrame, Date.now() - decisionStartedAt)
+                if (Math.abs(nextFps - appliedFps) >= 0.05) {
+                  appliedFps = nextFps
+                  frames.setFps?.(Math.max(0.25, nextFps))
+                }
+              }
             } catch (error) {
               if (controller.signal.aborted) throw error
               setRecord({ modelConnected: false })

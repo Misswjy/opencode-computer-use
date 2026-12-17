@@ -164,6 +164,9 @@ test("FrameBridge validates options and reports missing ffmpeg", async () => {
     ffmpegPath: "/nonexistent/definitely-no-ffmpeg",
     onFrame() {},
   })
+  expect(() => bridge.setFps(0)).toThrow("fps")
+  expect(() => bridge.setFps(61)).toThrow("fps")
+  bridge.setFps(4)
   await expect(bridge.start()).rejects.toThrow("ffmpeg")
   await bridge.close()
 })

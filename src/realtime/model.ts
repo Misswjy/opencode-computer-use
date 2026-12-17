@@ -119,11 +119,11 @@ const SYSTEM_PROMPT = `你是一个在 macOS 上操作单个桌面窗口的实�
 - 需要控件令牌时只能从 controls 中选择 elementToken；不要编造令牌。
 - 每次只做一个动作；界面可能需要时间变化，必要时使用 wait（毫秒，最多 2000）。
 - 不要自动重放效果未知的动作，先观察最新画面再决定。
+- 如果 frame.omitted 为 true，表示画面自上次送模后没有变化且本次未重复附图片；需要新画面时输出 wait，不要凭空猜测新坐标。
 - 不要执行与目标无关的动作；除非 goal 明确要求，否则不要发送消息或提交不可逆操作。
 - 任务完成或无法继续时输出 done 并在 summary 说明实际结果。`
 
 function userPrompt(input: ModelDecisionInput) {
-  const frameBytes = input.frame.data.length
   const payload = {
     goal: input.goal,
     step: input.step + 1,
@@ -135,13 +135,20 @@ function userPrompt(input: ModelDecisionInput) {
       height: input.frame.height,
       seq: input.frame.seq,
       capturedAt: input.frame.capturedAt,
-      bytes: frameBytes,
+      bytes: input.frame.data?.length ?? 0,
+      ...(input.frame.changed !== undefined && { changed: input.frame.changed }),
+      ...(input.frame.omitted && { omitted: true }),
+      ...(input.frame.diff !== undefined && { diff: input.frame.diff }),
     },
     recentActions: input.recentActions.slice(-8),
     controls: trimControls(input.controls),
     ...(input.feedback && { feedback: input.feedback }),
   }
-  return `当前最新画面是一张 ${input.frame.width}×${input.frame.height} JPEG 视频帧（帧序号 ${input.frame.seq}）。请基于这张图输出下一步 JSON 动作。\n${JSON.stringify(payload)}`
+  const includesImage = !input.frame.omitted && input.frame.data !== undefined
+  const textNotice = includesImage
+    ? `当前最新画面是一张 ${input.frame.width}×${input.frame.height} JPEG 视频帧（帧序号 ${input.frame.seq}）。请基于这张图输出下一步 JSON 动作。`
+    : `当前画面自上次送模后未检测到明显变化，本次未重复附上图片（帧序号 ${input.frame.seq}，${input.frame.width}×${input.frame.height}）。请结合最近动作结果决定 wait、done 或其他动作，不要凭空猜测新坐标。`
+  return `${textNotice}\n${JSON.stringify(payload)}`
 }
 
 export class OpenAICompatibleModelAdapter implements ModelAdapter {
@@ -154,20 +161,21 @@ export class OpenAICompatibleModelAdapter implements ModelAdapter {
     if (signal.aborted) throw new DesktopError("cancelled", "实时模型请求已取消。")
     const timeout = AbortSignal.timeout(this.config.timeoutMs)
     const combined = AbortSignal.any([signal, timeout])
+    const prompt = userPrompt(input)
+    const userContent = !input.frame.omitted && input.frame.data
+      ? [
+          { type: "text", text: prompt },
+          {
+            type: "image_url",
+            image_url: { url: `data:image/jpeg;base64,${input.frame.data.toString("base64")}` },
+          },
+        ]
+      : prompt
     const body = {
       model: this.model.modelID,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: userPrompt(input) },
-            {
-              type: "image_url",
-              image_url: { url: `data:image/jpeg;base64,${input.frame.data.toString("base64")}` },
-            },
-          ],
-        },
+        { role: "user", content: userContent },
       ],
       ...(this.config.jsonMode && { response_format: { type: "json_object" } }),
       ...(this.config.maxTokens > 0 && { max_tokens: this.config.maxTokens }),

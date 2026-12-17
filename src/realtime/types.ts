@@ -62,12 +62,18 @@ export type ModelDecisionInput = {
   target: RealtimeTarget
   appName?: string
   frame: {
-    data: Buffer
+    data?: Buffer
     width: number
     height: number
     seq: number
     capturedAt: string
     mime: "image/jpeg"
+    /** 是否检测到画面变化；画面未变化时可省略图片以降低成本。 */
+    changed?: boolean
+    /** true 表示本次决策未附图片（与上次送模画面重复）。 */
+    omitted?: boolean
+    /** 归一化画面差异，约 0–1。 */
+    diff?: number
   }
   recentActions: RealtimeActionLogEntry[]
   controls: RealtimeControlSummary[]
@@ -82,6 +88,8 @@ export interface ModelAdapter {
 export interface RealtimeFrameSource {
   latest(): JpegFrame | undefined
   waitForNext(afterSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<JpegFrame>
+  /** 动态调整解码输出帧率（可选；测试假帧源可不实现）。 */
+  setFps?(fps: number): void
   close(): Promise<void>
 }
 
@@ -198,4 +206,14 @@ export type RealtimeOptions = RealtimeProviderOptions & {
   firstFrameTimeoutMs?: number
   verificationFrameTimeoutMs?: number
   maxConsecutiveFailures?: number
+  /** 画面去重：未变化帧等待变化，仍无变化则不重复附图片送模。默认 true。 */
+  frameDedupe?: boolean
+  /** 帧变化阈值（32×32 灰度平均差，约 0–1）。默认 0.01。 */
+  frameDiffThreshold?: number
+  /** 画面未变化时等待变化帧的最长毫秒数。默认 1200。 */
+  unchangedWaitMs?: number
+  /** 按画面变化与模型延迟动态调整送模/解码帧率。默认 true。 */
+  dynamicFps?: boolean
+  /** 动态降帧下限。默认 0.5 fps。 */
+  minDynamicFps?: number
 }

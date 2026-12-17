@@ -92,7 +92,7 @@ export class FrameBridge {
   }
   latest?: JpegFrame
   private child?: ChildProcessWithoutNullStreams
-  private readonly fps: number
+  private fps: number
   private readonly maxWidth?: number
   private readonly quality: number
   private readonly ffmpegPath: string
@@ -174,6 +174,12 @@ export class FrameBridge {
       throw error
     })
     this.offFrame = this.source.on("frame", frame => this.writeFrame(frame))
+  }
+
+  /** 动态调整输出 JPEG 帧率；首帧仍立即输出，后续按新间隔节流。 */
+  setFps(fps: number) {
+    if (!Number.isFinite(fps) || fps <= 0 || fps > 60) throw new Error("fps 必须在 (0, 60] 范围内。")
+    this.fps = fps
   }
 
   async close(): Promise<void> {

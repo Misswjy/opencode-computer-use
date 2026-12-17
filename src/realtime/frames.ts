@@ -57,6 +57,11 @@ export class ProcessRealtimeFrameSource implements RealtimeFrameSource {
     return this.latestFrame
   }
 
+  setFps(fps: number) {
+    if (!Number.isFinite(fps)) return
+    this.bridge.setFps(Math.min(60, Math.max(0.25, fps)))
+  }
+
   waitForNext(afterSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<JpegFrame> {
     if (signal?.aborted) return Promise.reject(new DesktopError("cancelled", "实时操作已取消。"))
     if (this.failure) return Promise.reject(this.failure)
