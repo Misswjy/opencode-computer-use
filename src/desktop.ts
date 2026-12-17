@@ -10,7 +10,9 @@ import { RealtimeRuntime } from "./realtime/loop"
 import type {
   RealtimeActResult,
   RealtimeControlSummary,
+  RealtimeHooks,
   RealtimeOptions,
+  RealtimeRunFinishedNotice,
   RealtimeStartCall,
   RealtimeWindowSession,
 } from "./realtime/types"
@@ -100,6 +102,7 @@ const realtimeRunInput = z.strictObject({
   maxSteps: z.int().min(1).max(100).optional().describe("最多动作步数，默认 30。"),
   timeoutMs: z.int().min(1000).max(600_000).optional().describe("总超时毫秒，默认 120000。"),
   stopOn: z.enum(["done", "timeout", "maxSteps"]).optional(),
+  background: z.boolean().optional().describe("是否后台运行：启动授权与视频流后立即返回 runId，结束时自动向当前会话注入结果；默认 false 等待结束。"),
 })
 const realtimeStatusInput = z.strictObject({
   runId: name.optional().describe("desktop_realtime_run 返回的 runId；省略时列出当前会话的运行记录。"),
@@ -234,7 +237,7 @@ type Platform = Pick<typeof helper, "installed" | "resolve" | "verify"> & {
 export function createDesktop(
   permission: Permission, driver: DesktopDriver | DesktopError, platform: Platform = helper,
   disabledElectronDragApps: readonly string[] = [], activity?: Activity, streams?: StreamManager,
-  realtimeOptions?: RealtimeOptions,
+  realtimeOptions?: RealtimeOptions, realtimeHooks?: RealtimeHooks,
 ) {
   const withDesktopLock = createDesktopMutex()
   const stop = new AbortController()
@@ -553,6 +556,18 @@ export function createDesktop(
       },
     })
     checkCancelled(opSignal)
+    const wechat = app.appId === "com.tencent.xinWeChat"
+    if (wechat) {
+      await permission.assert({
+        ...auth, action: "desktop_foreground", resources: [app.appId], save: [app.appId],
+        metadata: {
+          tool: "desktop_realtime_run", mode: "foreground", app: app.name, appId: app.appId,
+          pid: target.pid, windowId: target.windowId, runId,
+          notice: "实时运行在微信窗口逐字输入文字时会把该窗口置前并使用真实键盘事件；不会自动发送消息，每次只输入当前动作文本。",
+        },
+      })
+      checkCancelled(opSignal)
+    }
 
     const verifiedApps = await platform.verify(apps, target.windowId, opSignal)
     checkCancelled(opSignal)
@@ -673,9 +688,19 @@ export function createDesktop(
           } else {
             inputAction = toInputAction(action, target, snapshotId)
           }
+          const foreground = action.action === "type" && action.method === "unicode"
+          const activate = foreground && platform.activate
+            ? async () => {
+                await activity?.begin(call.sessionID, "foreground")
+                await platform.activate!(verified, target.windowId, combined)
+                const fresh = await platform.verify([verified], target.windowId, combined)
+                checkCancelled(combined)
+                return fresh[0] ?? verified
+              }
+            : undefined
           let result
           try {
-            result = await driver.input(call.sessionID, verified, inputAction, combined)
+            result = await driver.input(call.sessionID, verified, inputAction, combined, activate)
           } catch (error) {
             if (combined.aborted || (error instanceof DesktopError && error.code === "cancelled")) throw error
             if (error instanceof DesktopError) {
@@ -688,6 +713,8 @@ export function createDesktop(
               result: "error", code: "action_error",
               reason: error instanceof Error ? error.message : String(error),
             } satisfies RealtimeActResult
+          } finally {
+            if (foreground) await activity?.begin(call.sessionID, "background").catch(() => {})
           }
           const data = readResultJson(result)
           const effect = typeof data.effect === "string" ? data.effect : undefined
@@ -701,6 +728,8 @@ export function createDesktop(
             ...(typeof data.reason === "string" && { reason: data.reason }),
             ...(typeof data.route === "string" && { route: data.route }),
             ...(effect && { effect }),
+            ...(typeof data.next === "string" && { next: data.next }),
+            ...(typeof data.posted === "number" && { posted: data.posted }),
           } satisfies RealtimeActResult
         })
       },
@@ -728,14 +757,52 @@ export function createDesktop(
         const model = request.model ?? realtimeOptions?.defaultModel
         if (!model)
           throw new DesktopError("invalid_arguments", "需要提供 model，或配置插件选项 realtime.defaultModel。")
-        const result = await realtimeRuntime.run({
+        const runCall = {
           sessionID: call.sessionID,
           agent: call.agent,
           messageID: call.messageID,
           id: call.id,
-          signal: call.signal,
-        }, { ...request, model })
-        return { content: JSON.stringify(result) }
+          signal: request.background ? new AbortController().signal : call.signal,
+        }
+        if (!request.background) {
+          const result = await realtimeRuntime.run(runCall, { ...request, model })
+          return { content: JSON.stringify(result) }
+        }
+        const handle = realtimeRuntime.start(runCall, { ...request, model })
+        const outcome = await Promise.race([
+          handle.ready.then(() => ({ kind: "ready" as const })),
+          handle.done.then(
+            result => ({ kind: "finished" as const, result }),
+            error => ({ kind: "rejected" as const, error }),
+          ),
+        ])
+        if (outcome.kind === "ready") {
+          const notify = (notice: RealtimeRunFinishedNotice) => {
+            Promise.resolve(realtimeHooks?.onRealtimeFinished?.(notice))
+              .catch(error => console.error("[computer-use] 实时运行完成回调失败", error))
+          }
+          void handle.done.then(
+            result => notify({
+              sessionID: call.sessionID, runId: handle.runId, target: request.target,
+              background: true, result,
+            }),
+            error => notify({
+              sessionID: call.sessionID, runId: handle.runId, target: request.target, background: true,
+              error: error instanceof DesktopError
+                ? { code: error.code, reason: error.message }
+                : { code: "realtime_error", reason: error instanceof Error ? error.message : String(error) },
+            }),
+          )
+          return { content: JSON.stringify({
+            runId: handle.runId,
+            status: "running",
+            background: true,
+            target: request.target,
+            hint: "后台实时运行已启动，结束时自动向当前会话注入结果；可用 desktop_realtime_status 查询，desktop_realtime_stop 停止。",
+          }) }
+        }
+        if (outcome.kind === "finished") return { content: JSON.stringify(outcome.result) }
+        throw outcome.error
       }
       if (tool === "realtime_status") {
         const parsed = realtimeStatusInput.safeParse(input)
@@ -807,7 +874,7 @@ export function createDesktop(
       if (mac && realtimeRuntime) {
         editor.add({
           name: "realtime_run", options,
-          description: "仅 macOS。在单次工具调用内对指定窗口建立实时观察—模型决策—后台操作—验证闭环，直到模型 done、用户取消、超时、达到步数上限或连续失败。开始时一次性申请该窗口的 desktop 应用授权，后续动作不逐次询问；动作仍经过白名单、坐标边界与无截图 window_state 刷新 snapshotId，像素坐标使用 video-frame。默认最多 30 步、120 秒、2 fps，并启用画面去重与动态降帧（画面未变化时不重复附图片，静止或模型变慢时自动降低送模与解码帧率）；仅后台操作，不切换窗口、不执行任意脚本。返回 runId、status、steps、summary、lastFrameSeq、stopReason 与动作日志。",
+          description: "仅 macOS。对指定窗口建立实时观察—模型决策—后台操作—验证闭环，直到模型 done、用户取消、超时、达到步数上限或连续失败。background:true 时在授权、建流和首帧完成后立即返回 runId，结束时自动向当前会话注入 synthetic 结果消息并保留 realtime_status/realtime_stop；默认 false 则等待结束。开始时一次性申请该窗口的 desktop 应用授权，后续动作不逐次询问；动作仍经过白名单、坐标边界与无截图 window_state 刷新 snapshotId，像素坐标使用 video-frame。默认最多 30 步、120 秒、2 fps，并启用画面去重与动态降帧；仅后台操作，不切换窗口、不执行任意脚本。返回 runId、status、steps、summary、lastFrameSeq、stopReason 与动作日志。",
           input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
           execute: (input, call) => executeRealtime("realtime_run", input, call),
         })
@@ -858,8 +925,15 @@ export function createDesktop(
       }
     },
 
-    async endSession(id: string) {
-      if (realtimeRuntime) await realtimeRuntime.stopSession(id)
+    async hasActiveRealtime(id: string) {
+      return Boolean(realtimeRuntime?.store.active(id).length)
+    },
+
+    async endSession(id: string, force = false) {
+      if (realtimeRuntime) {
+        if (!force && realtimeRuntime.store.active(id).length) return
+        await realtimeRuntime.stopSession(id)
+      }
       if (streamManager) await streamManager.endSession(id)
       if (driver instanceof DesktopError || stop.signal.aborted) return
       await withDesktopLock(undefined, () => driver.endSession(id))

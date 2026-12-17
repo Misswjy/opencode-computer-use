@@ -23,7 +23,7 @@
 
 ## 2. 设计原则
 
-1. **单次工具调用承载闭环**：`realtime_run` 在工具调用内部循环，调用返回前 session 不会进入 `idle`，不会被现有 `session.idle` 清理误停流；返回或取消时统一停止流与采集资源。
+1. **单次工具调用或插件后台 Run 承载闭环**：`realtime_run` 在工具调用内部循环；`background:true` 时改为插件进程内后台 Run，启动后立即返回 `runId`，不随工具调用结束或 `session.idle` 清理而停止。结束（完成、超时、停止或失败）时通过 `session.synthetic` 向原会话注入结果并自动唤醒。返回或取消时统一停止流与采集资源。
 2. **模型只产出结构化动作**：不让模型生成自由脚本，不允许任意命令、任意应用或窗口切换。
 3. **复用现有坐标与令牌机制**：动作执行必须使用最新无截图 `window_state` 刷新的 `snapshotId`，像素坐标走 `video-frame` 映射，不新增第二套坐标逻辑。
 4. **不做隐式键鼠通道**：所有动作经过统一动作执行器、权限策略和动作日志。
@@ -69,6 +69,7 @@ realtime_run({
   maxSteps?: number,               // 默认 30
   timeoutMs?: number,              // 默认 120000
   stopOn?: "done" | "timeout" | "maxSteps",
+  background?: boolean,            // true 时授权、建流和首帧完成后立即返回 runId
 })
 ```
 

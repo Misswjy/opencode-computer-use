@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto"
 import type { JpegFrame } from "../frame-bridge"
 import { DesktopError } from "../errors"
-import { actionLogEntry, InvalidRealtimeAction, parseRealtimeAction, trimControls } from "./actions"
+import {
+  actionLogEntry, InvalidRealtimeAction, parseRealtimeAction, trimControls, validateRealtimeAction,
+} from "./actions"
 import {
   AdaptiveFrameRate, compareFrameSignatures, fingerprintFrame, type FrameSignature,
 } from "./dedupe"
@@ -16,6 +18,7 @@ import type {
   RealtimeFrameSourceFactory,
   RealtimeModelRef,
   RealtimeOptions,
+  RealtimeRunHandle,
   RealtimeRunInput,
   RealtimeRunResult,
   RealtimeRunStatus,
@@ -159,8 +162,20 @@ export class RealtimeRuntime {
     await Promise.all(entries.map(entry => entry.done))
   }
 
-  async run(call: RealtimeStartCall, input: RealtimeRunInput): Promise<RealtimeRunResult> {
+  start(call: RealtimeStartCall, input: RealtimeRunInput): RealtimeRunHandle {
     const runId = `run-${randomUUID()}`
+    const ready = Promise.withResolvers<void>()
+    const done = this.executeRun(runId, call, input, () => ready.resolve())
+    return { runId, ready: ready.promise, done }
+  }
+
+  async run(call: RealtimeStartCall, input: RealtimeRunInput): Promise<RealtimeRunResult> {
+    return await this.start(call, input).done
+  }
+
+  private async executeRun(
+    runId: string, call: RealtimeStartCall, input: RealtimeRunInput, onReady: () => void,
+  ): Promise<RealtimeRunResult> {
     const startedAtMs = Date.now()
     const startedAt = nowIso()
     const timeoutMs = input.timeoutMs ?? 120_000
@@ -283,6 +298,7 @@ export class RealtimeRuntime {
         }
         lastFrameSeq = currentFrame.seq
         setRecord({ lastFrameSeq })
+        onReady()
 
         let consecutiveFailures = 0
         for (;;) {
@@ -389,7 +405,9 @@ export class RealtimeRuntime {
                 : new DesktopError("model_error", `实时模型决策失败：${error instanceof Error ? error.message : String(error)}`)
             }
             try {
-              action = parseRealtimeAction(raw, { width: currentFrame.width, height: currentFrame.height })
+              const parsed = parseRealtimeAction(raw, { width: currentFrame.width, height: currentFrame.height })
+              validateRealtimeAction(parsed, input.target)
+              action = parsed
               break
             } catch (error) {
               if (!(error instanceof InvalidRealtimeAction)) throw error
@@ -441,7 +459,9 @@ export class RealtimeRuntime {
           }
 
           const stepNumber = steps + 1
-          let actResult: { result: RealtimeActionResult; code?: string; reason?: string; route?: string }
+          let actResult: {
+            result: RealtimeActionResult; code?: string; reason?: string; route?: string; next?: string; posted?: number
+          }
           try {
             actResult = await session.act(
               action,

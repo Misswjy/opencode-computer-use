@@ -23,9 +23,9 @@
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.0-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.1-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.4.0/opencode-computer-use-0.4.0-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.4.1/opencode-computer-use-0.4.1-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
   ./build.sh
   ./bin/cua-helper status
@@ -112,9 +112,9 @@ bun install --frozen-lockfile
 | `desktop_stream_start` | 仅 macOS。二选一：`target` 或 `display:"primary"`；可选 `fps`（1–30，默认 15）、`maxWidth`/`maxHeight`（偶数，最大 1280×720）、`bitrateKbps`（默认 2500）、`adaptiveBitrate`（默认 false）。启动无音频的 H.264 实时视频流，返回 `streamId`、`signalingUrl`、`previewUrl`、`token`；窗口流还返回 `coordinateSpace`（`frame:"video-frame"`、帧 `width/height`、窗口图像网格 `windowImage` 与映射 `scale`）。立即返回，不创建快照。窗口流复用 `desktop` 授权，主屏流复用 `desktop_display` 授权。同一会话的新流会替换旧流，目标变化或会话结束时自动停止。 |
 | `desktop_stream_status` | 仅 macOS。可选 `streamId`。返回当前会话的视频流状态、连接状态、分辨率、当前码率、控制通道状态、实测吞吐（`throughput.sentFps`/`sentKbps`）与发送统计；流停止或失败后保留最后状态。 |
 | `desktop_stream_stop` | 仅 macOS。可选 `streamId`。停止指定流或当前会话全部活跃流，并释放采集进程、WebRTC 连接和本机信令端口。 |
-| `desktop_realtime_run` | 仅 macOS。必填 `target`、`goal`，`model` 为 `{ providerID, modelID }`（可省略并使用插件选项 `realtime.defaultModel`）；可选 `fps`（默认 2）、`maxSteps`（默认 30）、`timeoutMs`（默认 120000）。在单次工具调用内启动窗口流与进程内帧源，循环执行“取最新帧 → 模型输出 JSON 动作 → 校验白名单/边界 → 无截图 `window_state` 刷新 `snapshotId` → 后台执行 → 等待下一帧验证”。开始时一次性申请该窗口的 `desktop` 授权，后续动作不重复询问；像素动作使用 `video-frame` 坐标并复用现有坐标映射。返回 `runId`、`status`（`done`/`stopped`/`timeout`/`max_steps`/`failed`）、`steps`、`summary`、`lastFrameSeq`、`stopReason` 与动作日志。支持 `click`、`scroll`、`type`、`key`、`wait`、`done`，仅后台操作，非法动作会要求模型重试一次且不执行输入。 |
+| `desktop_realtime_run` | 仅 macOS。必填 `target`、`goal`，`model` 为 `{ providerID, modelID }`（可省略并使用插件选项 `realtime.defaultModel`）；可选 `fps`（默认 2）、`maxSteps`（默认 30）、`timeoutMs`（默认 120000）、`background`（默认 false）。在单次工具调用内启动窗口流与进程内帧源，循环执行“取最新帧 → 模型输出 JSON 动作 → 校验白名单/边界 → 无截图 `window_state` 刷新 `snapshotId` → 后台执行 → 等待下一帧验证”。`background:true` 时在授权、建流和首帧完成后立即返回 `{ runId, status:"running" }`，结束时由插件向原会话注入 synthetic 结果消息自动唤醒，运行不再随工具调用或 `session.idle` 清理而终止，可用 `realtime_status`/`realtime_stop` 管理；默认 false 则等待结束。开始时一次性申请该窗口的 `desktop` 授权，后续动作不重复询问；像素动作使用 `video-frame` 坐标并复用现有坐标映射。返回 `runId`、`status`（`done`/`stopped`/`timeout`/`max_steps`/`failed`）、`steps`、`summary`、`lastFrameSeq`、`stopReason` 与动作日志。支持 `click`、`scroll`、`type`、`key`、`wait`、`done`，仅后台操作，非法动作会要求模型重试一次且不执行输入。 |
 | `desktop_realtime_status` | 仅 macOS。可选 `runId`；按运行返回阶段、步数、最近动作、帧序号、模型连接状态与停止原因，省略时列出当前会话的运行记录。 |
-| `desktop_realtime_stop` | 仅 macOS。可选 `runId`；停止指定运行或当前会话全部活跃实时运行，并释放视频流、ffmpeg 解码进程与模型请求。工具调用被取消、会话删除、插件卸载、超时、窗口变化、敏感应用和连续动作失败也会触发清理。 |
+| `desktop_realtime_stop` | 仅 macOS。可选 `runId`；停止指定运行或当前会话全部活跃实时运行，并释放视频流、ffmpeg 解码进程与模型请求。工具调用取消、会话删除、插件卸载、超时、窗口变化、敏感应用和连续动作失败也会触发清理。 |
 
 点击、插入、赋值、按键、滚动都必须传入同一窗口的 `target` 和最新 `snapshotId`。省略 `mode` 即后台操作。控件令牌和坐标不能混用。拖拽尚未开放。
 
@@ -124,7 +124,7 @@ WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`�
 
 **实时 Agent Runtime（仅 macOS）** 使用 `desktop_realtime_run` 把“观察最新 JPEG 帧 → 模型输出单个 JSON 动作 → 校验并执行后台输入 → 等待下一帧”放在同一次工具调用内。它复用窗口流、`StreamClient`、`FrameBridge`、`coordinateSpace` 与现有 Driver 快照机制，不经过外部 `stream:frames` 进程，也不新增隐式键鼠通道。模型仅能输出 `click`、`scroll`、`type`、`key`、`wait`、`done` 之一，字段严格校验；每步在动作前用不带截图的 `window_state` 刷新 `snapshotId` 和控件令牌，坐标按 `video-frame` 映射。授权在开始时一次性申请并绑定本次 `sessionID`、`target` 与 `runId`；运行期间保持后台蓝光提示，停止时统一关闭帧源、ffmpeg、窗口流与模型请求。
 
-第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序从插件选项与环境变量读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`，以及 `OPENCODE_REALTIME_BASE_URL`、`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`、`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。实时循环遇到 `target_focus_unconfirmed`、`target_changed`、`window_not_visible`、敏感应用、流/解码失败、模型错误、连续两次动作失败或非法动作重试仍失败时立即停止并如实返回；第一版仅支持后台操作。
+第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`、OpenCode 已配置 provider 的 `baseURL/apiKey`（来自插件 provider inventory 与 `opencode.json`）、`OPENCODE_REALTIME_BASE_URL`/`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`/`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。`background:true` 的实时运行由插件进程持有，授权、窗口流与结果唤醒均不依赖外部 shell；`session.idle` 等普通生命周期事件不会终止活跃后台运行，`session.deleted`、插件卸载或 `realtime_stop` 会统一停止并清理。实时循环遇到 `target_focus_unconfirmed`、`target_changed`、`window_not_visible`、敏感应用、流/解码失败、模型错误、连续两次动作失败或非法动作重试仍失败时立即停止并如实返回；第一版仅支持后台操作。
 
 为降低视觉模型成本，运行时每步只保留最新一帧 JPEG，并用 32×32 灰度缩略图差异（默认阈值 `0.01`，无法解码时回退 JPEG 字节哈希）做帧去重：画面未变化时先等待最多 `realtime.unchangedWaitMs`（默认 1200ms）的新变化帧；仍无变化则不重复向模型附图片，只发送文本状态与最近动作结果。动态帧率默认开启，画面静止或模型延迟升高时逐步降低送模频率并同步调整 `FrameBridge` 解码输出帧率（下限默认 0.5 fps），画面恢复变化且响应较快时逐步回升到请求的 `fps` 上限；可用插件选项 `realtime.frameDedupe:false`、`realtime.dynamicFps:false` 或对应阈值/等待时间选项调整。
 

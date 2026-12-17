@@ -109,6 +109,7 @@ const SYSTEM_PROMPT = `你是一个在 macOS 上操作单个桌面窗口的实�
 {"thought":"简短理由","action":"click","x":123,"y":456}
 {"thought":"简短理由","action":"scroll","x":123,"y":456,"direction":"up|down|left|right","by":"line|page"}
 {"thought":"简短理由","action":"type","text":"要输入的文字","elementToken":"可选编辑控件令牌"}
+微信自绘输入框可附加 "method":"unicode"（仍需最新 AXWindow 令牌，插件会前台逐字输入，不会自动按回车）
 {"thought":"简短理由","action":"key","combo":"cmd+t","elementToken":"可选控件令牌"}
 {"thought":"简短理由","action":"wait","ms":500}
 {"action":"done","summary":"实际完成情况摘要"}
@@ -120,6 +121,8 @@ const SYSTEM_PROMPT = `你是一个在 macOS 上操作单个桌面窗口的实�
 - 每次只做一个动作；界面可能需要时间变化，必要时使用 wait（毫秒，最多 2000）。
 - 不要自动重放效果未知的动作，先观察最新画面再决定。
 - 如果 frame.omitted 为 true，表示画面自上次送模后没有变化且本次未重复附图片；需要新画面时输出 wait，不要凭空猜测新坐标。
+- 微信窗口（window.target.appId 为 com.tencent.xinWeChat）自绘输入框无法后台输入时，type 动作带 "method":"unicode" 和最新控件树中的 AXWindow elementToken；单批普通文本最多 16 个 UTF-16 单元且不含回车/换行/Tab；需要发送时再单独输出 key 动作 combo:"return"。
+- 微信 unicode 输入的投递结果通常是 unverifiable 并可能带 posted 与 next，这表示文字已尝试逐字投递但不会自动发送，不要因此重复 type。只要 goal 明确要求发送且画面/草稿已有目标文字，下一步应输出 {"action":"key","combo":"return"} 发送，再用 wait 观察结果；不要连续多次输入同一段文字。
 - 不要执行与目标无关的动作；除非 goal 明确要求，否则不要发送消息或提交不可逆操作。
 - 任务完成或无法继续时输出 done 并在 summary 说明实际结果。`
 

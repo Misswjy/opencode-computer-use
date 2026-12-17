@@ -13,7 +13,7 @@ export type RealtimeAction =
       direction: "up" | "down" | "left" | "right"
       by: "line" | "page"
     }
-  | { thought?: string; action: "type"; text: string; elementToken?: string }
+  | { thought?: string; action: "type"; text: string; elementToken?: string; method?: "unicode" }
   | { thought?: string; action: "key"; combo: string; elementToken?: string }
   | { thought?: string; action: "wait"; ms: number }
   | { thought?: string; action: "done"; summary: string }
@@ -29,12 +29,15 @@ export type RealtimeActionLogEntry = {
   direction?: string
   by?: string
   text?: string
+  method?: string
   combo?: string
   elementToken?: string
   ms?: number
   code?: string
   reason?: string
   route?: string
+  next?: string
+  posted?: number
   verifiedFrameSeq?: number
 }
 
@@ -113,6 +116,8 @@ export type RealtimeActResult = {
   reason?: string
   route?: string
   effect?: string
+  next?: string
+  posted?: number
 }
 
 export type RealtimeWindowSession = {
@@ -153,6 +158,28 @@ export type RealtimeRunInput = {
   maxSteps?: number
   timeoutMs?: number
   stopOn?: "done" | "timeout" | "maxSteps"
+  background?: boolean
+}
+
+export type RealtimeRunHandle = {
+  runId: string
+  /** 启动阶段（授权、建流、首帧）完成后 resolve；启动前失败时保持 pending，由 done 返回失败结果。 */
+  ready: Promise<void>
+  done: Promise<RealtimeRunResult>
+}
+
+export type RealtimeRunFinishedNotice = {
+  sessionID: string
+  runId: string
+  target: RealtimeTarget
+  background: boolean
+  result?: RealtimeRunResult
+  error?: { code: string; reason: string }
+}
+
+export type RealtimeHooks = {
+  /** 后台实时运行结束（成功、超时、停止或失败）时回调，用于唤醒原会话。 */
+  onRealtimeFinished?: (notice: RealtimeRunFinishedNotice) => void | Promise<void>
 }
 
 export type RealtimeRunStatus = "done" | "stopped" | "timeout" | "max_steps" | "failed"

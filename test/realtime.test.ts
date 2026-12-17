@@ -9,6 +9,7 @@ import { DesktopError } from "../src/errors"
 import type { JpegFrame } from "../src/frame-bridge"
 import type { App } from "../src/helper"
 import { InvalidRealtimeAction, parseRealtimeAction } from "../src/realtime/actions"
+import { resolveRealtimeOptions } from "../src/realtime/config"
 import { AdaptiveFrameRate, compareFrameSignatures, fingerprintFrame } from "../src/realtime/dedupe"
 import { createRealtimeFrameSource } from "../src/realtime/frames"
 import { RealtimeRuntime } from "../src/realtime/loop"
@@ -17,7 +18,9 @@ import type {
   ModelAdapter,
   RealtimeFrameSource,
   RealtimeFrameSourceFactory,
+  RealtimeHooks,
   RealtimeOptions,
+  RealtimeRunFinishedNotice,
   RealtimeWindowSession,
 } from "../src/realtime/types"
 
@@ -192,29 +195,36 @@ function fixture(options: {
   decisions?: unknown[]
   realtime?: RealtimeOptions
   callTool?: ReturnType<typeof mock>
+  app?: App
+  windowState?: (input: GetWindowStateInput) => WindowStateOutput
+  postUnicode?: ReturnType<typeof mock>
+  hooks?: RealtimeHooks
 } = {}) {
+  const activeApp = options.app ?? app
   const windowStateInputs: GetWindowStateInput[] = []
   const callTool = options.callTool ?? mock(async (_name: string, _args: string) =>
     reply({ effect: "unverifiable", route: "synthetic_events" }))
+  const postUnicode = options.postUnicode ?? mock(async () => ({ posted: 2 }))
   const driver = new DesktopDriver({
     async startSession() { return { active: true } as StartSessionOutput },
     async getSession({ session }) { return { session, state: 0, implicit: false } as SessionOutput },
     callTool: callTool as never,
     async getWindowState(input) {
       windowStateInputs.push(input)
-      return state(input)
+      return options.windowState ? options.windowState(input) : state(input)
     },
     async getDesktopState() { throw new Error("unexpected display capture") },
     async endSession({ session }) { return { session: session!, active: false } },
     async shutdown() {},
     uniffiDestroy() {},
-  }, () => ({ accessibility: true, screenRecording: true }))
+  }, () => ({ accessibility: true, screenRecording: true }), postUnicode as never)
   const assert = mock(async () => {})
-  const resolve = mock(async () => [app])
+  const resolve = mock(async () => [activeApp])
   const verify = mock(async (apps: App[]) => apps)
+  const activate = mock(async () => {})
   const platform = {
-    resolve, verify,
-    installed: mock(async () => [{ appId: app.appId, name: app.name }]),
+    resolve, verify, activate,
+    installed: mock(async () => [{ appId: activeApp.appId, name: activeApp.name }]),
   }
   const streams = fakeStreams()
   const framesLog: string[] = []
@@ -250,7 +260,7 @@ function fixture(options: {
     ...options.realtime,
   }
   const desktop = createDesktop(
-    { assert }, driver, platform, [], undefined, streams.manager, realtimeOptions,
+    { assert }, driver, platform, [], undefined, streams.manager, realtimeOptions, options.hooks,
   )
   const tools: Record<string, { execute: (input: unknown, call: ToolContext) => Promise<Result> }> = {}
   desktop.register({ namespace() {}, add(tool) { tools[tool.name] = tool as never } })
@@ -259,8 +269,8 @@ function fixture(options: {
     return tools[name]!.execute(input, context)
   }
   return {
-    desktop, driver, call, tools, assert, resolve, verify, streams,
-    windowStateInputs, framesLog, modelInputs, callTool,
+    desktop, driver, call, tools, assert, resolve, verify, activate, streams,
+    windowStateInputs, framesLog, modelInputs, callTool, postUnicode,
   }
 }
 
@@ -307,6 +317,10 @@ test("parseRealtimeAction validates the whitelist, bounds, unknown fields and wa
     .toEqual({ action: "click", x: 10, y: 20, thought: "ok" })
   expect(parseRealtimeAction({ action: "scroll", x: 1, y: 2, direction: "down", by: "line" }, { width: 100, height: 100 }))
     .toMatchObject({ action: "scroll", direction: "down", by: "line" })
+  expect(parseRealtimeAction({ action: "type", text: "你好", elementToken: "tok", method: "unicode" }, { width: 100, height: 100 }))
+    .toMatchObject({ action: "type", method: "unicode" })
+  expect(() => parseRealtimeAction({ action: "type", text: "你好", method: "paste" }, { width: 100, height: 100 }))
+    .toThrow(/动作非法/)
   expect(() => parseRealtimeAction({ action: "click", x: 100, y: 0 }, { width: 100, height: 100 }))
     .toThrow(InvalidRealtimeAction)
   expect(() => parseRealtimeAction({ action: "click", x: 1, y: 2, extra: true }, { width: 100, height: 100 }))
@@ -373,6 +387,60 @@ test("realtime_run clicks video-frame coordinates, types, and uses fresh screens
   await f.desktop.dispose()
 })
 
+test("WeChat runs request foreground Unicode input once and type method unicode activates before posting", async () => {
+  const wechat = { ...app, appId: "com.tencent.xinWeChat", focused: false }
+  const wechatTarget = { appId: wechat.appId, pid: wechat.pid, windowId: target.windowId }
+  let focused = false
+  const f = fixture({
+    app: wechat,
+    decisions: [
+      { action: "type", text: "你好", elementToken: "s00000001:0", method: "unicode" },
+      { action: "done", summary: "已输入" },
+    ],
+    windowState(input) {
+      const base = state(input)
+      base.elements![0]!.role = "AXWindow"
+      base.elements![0]!.label = "微信"
+      return base
+    },
+  })
+  f.verify.mockImplementation(async (apps: App[]) => apps.map(item => ({ ...item, focused })))
+  f.activate.mockImplementation(async () => { focused = true })
+  const result = data(await f.call("realtime_run", {
+    target: wechatTarget, goal: "输入你好但不发送", model, timeoutMs: 5000,
+  }))
+  expect(result).toMatchObject({ status: "done", steps: 1, summary: "已输入" })
+  expect(result.actions[0]).toMatchObject({ action: "type", text: "你好", method: "unicode" })
+  expect(f.assert).toHaveBeenCalledTimes(2)
+  expect(f.assert).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    action: "desktop", metadata: expect.objectContaining({ tool: "desktop_realtime_run", mode: "background" }),
+  }))
+  expect(f.assert).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    action: "desktop_foreground", resources: [wechat.appId], save: [wechat.appId],
+    metadata: expect.objectContaining({ tool: "desktop_realtime_run", mode: "foreground", notice: expect.stringContaining("真实键盘") }),
+  }))
+  expect(f.activate).toHaveBeenCalledTimes(1)
+  expect(f.postUnicode).toHaveBeenCalledWith(wechat.pid, target.windowId, "你好", expect.any(AbortSignal))
+  expect(f.callTool).not.toHaveBeenCalled()
+  await f.desktop.dispose()
+})
+
+test("method unicode is rejected outside WeChat before any input is posted", async () => {
+  const f = fixture({
+    decisions: [
+      { action: "type", text: "你好", elementToken: "s00000001:0", method: "unicode" },
+      { action: "type", text: "你好", elementToken: "s00000001:0", method: "unicode" },
+    ],
+  })
+  const result = data(await f.call("realtime_run", { target, goal: "不支持", model, timeoutMs: 5000 }))
+  expect(result).toMatchObject({ status: "failed", steps: 0, stopReason: "invalid_action" })
+  expect(result.error).toMatchObject({ code: "invalid_action" })
+  expect(f.assert).toHaveBeenCalledTimes(1)
+  expect(f.postUnicode).not.toHaveBeenCalled()
+  expect(f.callTool).not.toHaveBeenCalled()
+  await f.desktop.dispose()
+})
+
 test("unchanged frames are omitted from repeated model images and dynamic fps downshifts", async () => {
   const frameLog: string[] = []
   const f = fixture({
@@ -421,6 +489,108 @@ test("invalid model output is rejected, retried once with feedback, and never ex
   expect(failed.streams.stopped).toEqual(["stream-1"])
   expect(failed.framesLog).toContain("frames:close")
   await failed.desktop.dispose()
+})
+
+test("background realtime_run returns immediately, survives tool cancellation, and notifies completion", async () => {
+  const pending = Promise.withResolvers<unknown>()
+  const notified = Promise.withResolvers<RealtimeRunFinishedNotice>()
+  const f = fixture({
+    decisions: [() => pending.promise],
+    hooks: {
+      onRealtimeFinished(notice) {
+        notified.resolve(notice)
+      },
+    },
+  })
+  const controller = new AbortController()
+  const started = data(await f.call("realtime_run", {
+    target, goal: "监听回复", model, timeoutMs: 5000, background: true,
+  }, "session-B", controller.signal))
+  expect(started).toMatchObject({ status: "running", background: true, target })
+  expect(started.runId).toMatch(/^run-/)
+  expect(f.streams.stopped).toEqual([])
+  expect(f.framesLog).not.toContain("frames:close")
+
+  controller.abort()
+  const status = data(await f.call("realtime_status", { runId: started.runId }, "session-B"))
+  expect(status.run).toMatchObject({ runId: started.runId, phase: "running" })
+
+  pending.resolve({ action: "done", summary: "收到回复：你好" })
+  const notice = await notified.promise
+  expect(notice).toMatchObject({
+    sessionID: "session-B",
+    runId: started.runId,
+    background: true,
+    result: { status: "done", summary: "收到回复：你好", stopReason: "done" },
+  })
+  expect(f.streams.stopped).toEqual(["stream-1"])
+  expect(f.framesLog).toContain("frames:close")
+  const finished = data(await f.call("realtime_status", { runId: started.runId }, "session-B"))
+  expect(finished.run).toMatchObject({ runId: started.runId, phase: "finished", status: "done" })
+  await f.desktop.dispose()
+})
+
+test("session cleanup keeps active background realtime runs alive unless forced", async () => {
+  const pending = Promise.withResolvers<unknown>()
+  const f = fixture({ decisions: [() => pending.promise] })
+  const started = data(await f.call("realtime_run", {
+    target, goal: "保持监听", model, timeoutMs: 5000, background: true,
+  }, "session-B"))
+  expect(f.streams.stopped).toEqual([])
+
+  await f.desktop.endSession("session-B")
+  expect(await f.desktop.hasActiveRealtime("session-B")).toBe(true)
+  expect(f.streams.stopped).toEqual([])
+  const running = data(await f.call("realtime_status", { runId: started.runId }, "session-B"))
+  expect(running.run).toMatchObject({ runId: started.runId, phase: "running" })
+
+  await f.desktop.endSession("session-B", true)
+  expect(await f.desktop.hasActiveRealtime("session-B")).toBe(false)
+  expect(f.streams.stopped).toEqual(["stream-1"])
+  expect(f.framesLog).toContain("frames:close")
+  const stopped = data(await f.call("realtime_status", { runId: started.runId }, "session-B"))
+  expect(stopped.run).toMatchObject({ runId: started.runId, phase: "finished", status: "stopped" })
+  await f.desktop.dispose()
+})
+
+test("resolveRealtimeOptions merges config, OpenCode provider list, and explicit plugin options", () => {
+  const options = resolveRealtimeOptions(
+    {
+      realtime: {
+        defaultModel: model,
+        providers: {
+          custom: { baseUrl: "https://explicit.example/v1", jsonMode: false },
+          xingzhan: { jsonMode: true },
+        },
+      },
+    },
+    {
+      data: [
+        { id: "xingzhan", settings: { baseURL: "https://list.example/v1", apiKey: "list-key" } },
+      ],
+    },
+    {
+      providers: {
+        xingzhan: { settings: { baseURL: "https://config.example/v1", apiKey: "config-key" } },
+      },
+    },
+  )
+  expect(options?.defaultModel).toEqual(model)
+  expect(options?.providers?.xingzhan).toMatchObject({
+    baseUrl: "https://list.example/v1",
+    apiKey: "list-key",
+    jsonMode: true,
+  })
+  expect(options?.providers?.custom).toEqual({
+    baseUrl: "https://explicit.example/v1",
+    jsonMode: false,
+  })
+  expect(resolveRealtimeOptions({}, undefined, {
+    providers: { other: { settings: { baseURL: "https://config.example/v1", apiKey: "key" } } },
+  })?.providers?.other).toMatchObject({
+    baseUrl: "https://config.example/v1",
+    apiKey: "key",
+  })
 })
 
 test("realtime_stop cancels an active model request and releases stream and frame resources", async () => {

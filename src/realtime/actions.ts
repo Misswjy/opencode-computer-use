@@ -22,7 +22,9 @@ const scroll = z.strictObject({
   direction: z.enum(["up", "down", "left", "right"]),
   by: z.enum(["line", "page"]),
 })
-const type = z.strictObject({ thought, action: z.literal("type"), text, elementToken: name.optional() })
+const type = z.strictObject({
+  thought, action: z.literal("type"), text, elementToken: name.optional(), method: z.literal("unicode").optional(),
+})
 const key = z.strictObject({ thought, action: z.literal("key"), combo: name, elementToken: name.optional() })
 const wait = z.strictObject({ thought, action: z.literal("wait"), ms: z.int().min(1).max(2000) })
 const done = z.strictObject({ thought, action: z.literal("done"), summary: z.string().max(2000) })
@@ -64,6 +66,13 @@ export function parseRealtimeAction(raw: unknown, frame: { width: number; height
   return action
 }
 
+/** 与目标应用相关的附加白名单校验；失败按非法动作处理并重试一次。 */
+export function validateRealtimeAction(action: RealtimeAction, target: { appId: string }) {
+  if (action.action === "type" && action.method === "unicode" && target.appId !== "com.tencent.xinWeChat") {
+    throw new InvalidRealtimeAction("method:\"unicode\" 仅支持微信窗口前台逐字输入。")
+  }
+}
+
 /** 把白名单动作转换为现有 Driver 输入契约；不复制任何模型提供的额外字段。 */
 export function toInputAction(
   action: Exclude<RealtimeAction, { action: "done" | "wait" }>,
@@ -88,6 +97,14 @@ export function toInputAction(
     case "type":
       if (!action.elementToken)
         throw new DesktopError("target_focus_unconfirmed", "后台输入文字需要最新控件树中的编辑控件 elementToken。")
+      if (action.method === "unicode") {
+        if (target.appId !== "com.tencent.xinWeChat")
+          throw new DesktopError("invalid_arguments", "method:\"unicode\" 仅支持微信窗口前台逐字输入。")
+        return {
+          ...common, mode: "foreground", tool: "type", method: "unicode",
+          elementToken: action.elementToken, text: action.text,
+        }
+      }
       return { ...common, tool: "type", elementToken: action.elementToken, text: action.text }
     case "key":
       return {
@@ -108,6 +125,8 @@ export function actionLogEntry(
   if (result.code) entry.code = result.code
   if (result.reason) entry.reason = result.reason
   if (result.route) entry.route = result.route
+  if (result.next) entry.next = result.next
+  if (result.posted !== undefined) entry.posted = result.posted
   switch (action.action) {
     case "click":
       entry.x = action.x
@@ -121,6 +140,7 @@ export function actionLogEntry(
       break
     case "type":
       entry.text = action.text.length > 120 ? `${action.text.slice(0, 120)}…` : action.text
+      if (action.method) entry.method = action.method
       if (action.elementToken) entry.elementToken = action.elementToken
       break
     case "key":

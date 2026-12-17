@@ -25,7 +25,7 @@ const files = [
   "helper/main.swift", "helper/Glow.swift", "helper/Stream.swift",
   "src/actions.ts", "src/activity.ts", "src/desktop.ts", "src/driver.ts", "src/errors.ts", "src/helper.ts",
   "src/stream.ts", "src/stream-page.ts", "src/stream-client.ts", "src/frame-bridge.ts",
-  "src/realtime/types.ts", "src/realtime/actions.ts", "src/realtime/dedupe.ts", "src/realtime/frames.ts",
+  "src/realtime/types.ts", "src/realtime/actions.ts", "src/realtime/config.ts", "src/realtime/dedupe.ts", "src/realtime/frames.ts",
   "src/realtime/model.ts", "src/realtime/loop.ts",
   "scripts/stream-client.ts", "scripts/stream-frames.ts",
   "skills/computer-use/SKILL.md",

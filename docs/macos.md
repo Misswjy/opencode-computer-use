@@ -4,13 +4,13 @@
 
 ## 1. 安装
 
-使用 Apple Silicon 原生终端，准备好 Xcode Command Line Tools（缺少时运行 `xcode-select --install`）。从 [GitHub Release](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.4.0) 下载以下两个附件，放在同一目录，先校验，再解压到要长期保留的位置：
+使用 Apple Silicon 原生终端，准备好 Xcode Command Line Tools（缺少时运行 `xcode-select --install`）。从 [GitHub Release](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.4.1) 下载以下两个附件，放在同一目录，先校验，再解压到要长期保留的位置：
 
 ```sh
-shasum -a 256 -c opencode-computer-use-0.4.0-darwin-arm64.tar.gz.sha256
+shasum -a 256 -c opencode-computer-use-0.4.1-darwin-arm64.tar.gz.sha256
 mkdir -p "$HOME/.local/share/opencode-plugins"
-tar -xzf opencode-computer-use-0.4.0-darwin-arm64.tar.gz -C "$HOME/.local/share/opencode-plugins"
-cd "$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.0-darwin-arm64"
+tar -xzf opencode-computer-use-0.4.1-darwin-arm64.tar.gz -C "$HOME/.local/share/opencode-plugins"
+cd "$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.1-darwin-arm64"
 ```
 
 从 Git 安装可直接进入仓库根目录，从这里开始：
@@ -30,7 +30,7 @@ bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'
 
 ```json
 {
-  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.4.0-darwin-arm64"],
+  "plugins": ["file:///Users/me/.local/share/opencode-plugins/opencode-computer-use-0.4.1-darwin-arm64"],
   "permissions": [
     { "action": "desktop", "resource": "*", "effect": "ask" },
     { "action": "desktop_foreground", "resource": "*", "effect": "ask" },
@@ -49,7 +49,7 @@ bun -e 'console.log(Bun.pathToFileURL(process.cwd()).href)'
 发布包和仓库包含 `skills/computer-use/SKILL.md`，用于约束“控件树优先、必要时截图、操作后回读”的工作流，推荐随插件安装。复制到 OpenCode 全局技能目录，或项目内的 `.opencode/skills/`：
 
 ```sh
-plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.0-darwin-arm64"
+plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.1-darwin-arm64"
 skills_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
 mkdir -p "$skills_dir"
 cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
