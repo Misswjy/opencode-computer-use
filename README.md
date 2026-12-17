@@ -23,9 +23,9 @@
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.3.2-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.4.0-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.3.2/opencode-computer-use-0.3.2-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.4.0/opencode-computer-use-0.4.0-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
   ./build.sh
   ./bin/cua-helper status

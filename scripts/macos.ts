@@ -39,7 +39,7 @@ const plugin = join(staging, name)
 
 function pack() {
   mkdirSync(dist, { recursive: true })
-  for (const dir of ["helper", "src", "scripts", "skills/computer-use"]) mkdirSync(join(plugin, dir), { recursive: true })
+  for (const dir of ["helper", "src", "src/realtime", "scripts", "skills/computer-use"]) mkdirSync(join(plugin, dir), { recursive: true })
   for (const file of files) copyFileSync(join(root, file), join(plugin, file))
   copyFileSync(join(root, "docs/macos.md"), join(plugin, "README.md"))
   writeFileSync(join(plugin, "package.json"), JSON.stringify(manifest, null, 2) + "\n")

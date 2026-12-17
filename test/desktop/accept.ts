@@ -247,7 +247,7 @@ try {
     assert.deepEqual(JSON.parse(await run(catalog)), expected)
     const restored = JSON.parse(await run(`${list} return list`))
     assert(restored.windows.some((w: { target: typeof target }) => w.target.windowId === target.windowId))
-    console.log("PASS 发布包十二个工具、卸载后目录清空、重新加载后读取原窗口")
+    console.log("PASS 发布包十五个工具、卸载后目录清空、重新加载后读取原窗口")
   }
   if (foreground) {
     const { A, B } = await pair.state()
