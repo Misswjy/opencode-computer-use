@@ -51,7 +51,7 @@ WebRTC 本身只负责把连续画面低延迟、加密地送到接收端。要�
 
 | 项 | 选择 | 理由 |
 |---|---|---|
-| 采集 | macOS `ScreenCaptureKit` | 原生持续帧，支持单窗口和主屏，复用屏幕录制权限 |
+| 采集 | macOS `ScreenCaptureKit` / Windows `WGC` | 事件驱动，仅画面变化时编码并主动推送新帧；支持单窗口和主屏，复用屏幕录制权限 |
 | 编码 | `VideoToolbox`，H.264 Constrained Baseline | 硬件编码、CPU 占用低；WebRTC 客户端普遍支持 |
 | 输出规格 | 默认在 1280×720 内等比缩放，15 fps，可配置 1–30 fps | 控制码率与延迟，兼容 `profile-level-id=42e01f` |
 | 码率 | 默认约 2.5 Mbps，可配置 | 在文字清晰度与带宽之间折中 |
@@ -88,7 +88,7 @@ WebRTC 本身只负责把连续画面低延迟、加密地送到接收端。要�
 - 通过 `SCShareableContent.current` 定位目标：
   - 窗口：匹配 `windowID` 且 `owningApplication.processID` 一致，使用 `SCContentFilter(desktopIndependentWindow:)`；
   - 主屏：`CGMainDisplayID()` 对应的 `SCDisplay`，使用 `SCContentFilter(display:excludingWindows: [])`。
-- `SCStreamConfiguration` 设置 420v 像素格式、帧间隔、等比缩放、显示光标；输出宽高取偶数并限制在 720p 级别。
+- `SCStreamConfiguration` 设置 420v 像素格式、帧间隔、等比缩放、显示光标；输出宽高取偶数并限制在 720p 级别。只编码 `complete`/`started` 帧，丢弃 `idle` 等无新内容帧；缓存最近一帧，关键帧请求时立即用缓存画面补发。
 - `VideoToolbox` 输出带 4 字节长度前缀的 AVCC H.264 样本和 SPS/PPS；关键帧间隔约 1 秒，关闭帧重排，设置实时模式和目标码率。
 - stdout 使用二进制帧协议：`[u32 长度][u8 类型][payload]`：
   - 类型 1：配置 JSON（宽高、fps、编码）；
@@ -100,8 +100,8 @@ WebRTC 本身只负责把连续画面低延迟、加密地送到接收端。要�
 
 - 用 `werift` 创建只含一个 video sendonly transceiver 的 `RTCPeerConnection`。
 - 使用 `H264Packetizer`（`profile-level-id=42e01f;packetization-mode=1`，随关键帧携带 SPS/PPS）把访问单元封成 RTP，再写入 `MediaStreamTrack`。
-- 对端未连接或尚未收到首个关键帧时丢弃样本；连接建立后从下一个关键帧开始发送，避免花屏。
-- 监听 RTCP PLI／FIR 触发关键帧（helper stdin 控制或 1 秒关键帧间隔兜底）。
+- 对端未连接或尚未收到首个关键帧时丢弃样本；连接建立后请求关键帧并从关键帧开始发送，避免花屏。静态画面没有变化时不重复编码推送；新接收端连接或关键帧请求会立即用缓存画面补发当前帧。
+- 监听 RTCP PLI／FIR 触发关键帧（helper stdin 控制）。
 - 帧队列只保留最新帧，禁止积压造成延迟；WebRTC 发送队列设置合理上限。
 
 ### 5.3 control DataChannel
@@ -176,7 +176,7 @@ P0 已按以下范围落地：`helper/Stream.swift`（ScreenCaptureKit + VideoTo
 | `package.json` / `bun.lock` | 增加 `werift` 依赖 |
 | `THIRD_PARTY_NOTICES.md` | 补充 werift 等第三方许可说明 |
 | `scripts/release.ts` | 两端源码包分别包含平台 helper 及共享代码 |
-| `README.md`、`docs/macos.md`、`skills/computer-use/SKILL.md` | 更新工具数量、接口说明、权限与使用约束 |
+| `README.md`、`docs/macos.md`、`skills/computer-use/SKILL.md`、`skills/computer-use-realtime/SKILL.md` | 更新工具数量、接口说明、权限与使用约束 |
 | `test/stream.test.ts` 等 | 新增单元与 loopback 验收测试 |
 
 ## 8. 实施阶段
@@ -206,7 +206,7 @@ P0 已按以下范围落地：`helper/Stream.swift`（ScreenCaptureKit + VideoTo
 
 ### P2：Windows 与远程接入
 
-- Windows 11 已实现：[WGC 采集](../helper/windows/Stream.cs)通过 `CreateForWindow` 绑定 HWND 或 `CreateForMonitor` 绑定主屏，不采集光标。按 DWM 物理边界裁去窗口外沿，尺寸变化时结束采集。隐藏、最小化、归属或 DPI 变化后停止流。
+- Windows 11 已实现：[WGC 采集](../helper/windows/Stream.cs)通过 `CreateForWindow` 绑定 HWND 或 `CreateForMonitor` 绑定主屏，不采集光标。通过 `FrameArrived` 事件等待新画面，只编码变化帧并主动推送，静态窗口不重复编码；关键帧请求立即用缓存画面补发当前帧。按 DWM 物理边界裁去窗口外沿，尺寸变化时结束采集。隐藏、最小化、归属或 DPI 变化后停止流。
 - [编码器](../helper/windows/Encoder.cs)把 BGRA 通过管道送入用户安装的 FFmpeg `libx264`，从 FLV 视频标签提取 AVC 参数集、关键帧标志和 AVCC 访问单元。FFmpeg 命令行无法在线指定下一个 IDR 或重设码率，收到请求时在帧边界重建编码器，保持流 ID、时间基准和 WebRTC 连接。没有临时视频文件。
 - Windows 定位图使用内缩一像素的物理窗口尺寸和 Driver 缩放规则。仅控件树快照缺少原生截图上下文时，像素投递前本机补取窗口图并核对尺寸，不返给客户端或模型。主屏流无输入映射。
 - 远程消费场景增加 STUN／TURN、鉴权和更细的访问控制。

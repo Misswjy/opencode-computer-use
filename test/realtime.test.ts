@@ -295,22 +295,19 @@ test("frame fingerprint dedupes identical images and detects visible changes", a
   expect(compareFrameSignatures(a, b).changed).toBe(true)
 })
 
-test("AdaptiveFrameRate lowers on static frames and recovers on fast changing frames", () => {
+test("AdaptiveFrameRate ignores static frames, lowers on slow model and recovers on fast changes", () => {
   let now = 0
   const rate = new AdaptiveFrameRate(2, 0.5, () => now)
   expect(rate.fps).toBe(2)
   expect(rate.remainingDelay(0, 0)).toBe(0)
   now = 350
   expect(rate.remainingDelay(100)).toBe(250)
-  expect(rate.observe(false, 50)).toBeCloseTo(1.5)
-  expect(rate.observe(false, 50)).toBeCloseTo(1.125)
-  expect(rate.observe(false, 50)).toBeCloseTo(0.84375)
-  expect(rate.observe(false, 50)).toBeCloseTo(0.6328125)
-  expect(rate.observe(false, 50)).toBe(0.5)
-  expect(rate.observe(true, 100)).toBeCloseTo(0.625)
+  expect(rate.observe(false, 50)).toBe(2)
+  expect(rate.observe(true, 100)).toBe(2)
+  expect(rate.observe(true, 5000)).toBeCloseTo(1.7)
+  expect(rate.observe(true, 5000)).toBeCloseTo(1.445)
   for (let index = 0; index < 20; index++) rate.observe(true, 100)
   expect(rate.fps).toBe(2)
-  expect(rate.observe(true, 5000)).toBeCloseTo(1.7)
 })
 
 test("Windows Agent only accepts supported background UIA and video actions", () => {
@@ -572,7 +569,7 @@ test("unchanged frames are omitted from repeated model images and dynamic fps do
   expect(f.modelInputs[0]!.frame.data).toBeDefined()
   expect(f.modelInputs[1]!.frame).toMatchObject({ changed: false, omitted: true })
   expect(f.modelInputs[1]!.frame.data).toBeUndefined()
-  expect(frameLog.some(entry => entry.startsWith("frames:fps:"))).toBe(true)
+  expect(frameLog.some(entry => entry.startsWith("frames:fps:"))).toBe(false)
   expect(frameLog).toContain("frames:close")
   await f.desktop.dispose()
 })
@@ -856,6 +853,7 @@ test("OpenAI-compatible adapter sends the latest JPEG frame and reads JSON conte
     authorization: string | null
     body: {
       model: string
+      thinking?: unknown
       messages: Array<{ content: Array<{ type: string; image_url?: { url: string } }> }>
     }
   } | undefined
@@ -893,9 +891,59 @@ test("OpenAI-compatible adapter sends the latest JPEG frame and reads JSON conte
     expect(output).toContain('"action":"done"')
     expect(received?.authorization).toBe("Bearer secret")
     expect(received?.body.model).toBe("gpt-4.1-mini")
+    expect(received?.body.thinking).toBeUndefined()
     const content = received?.body.messages[1]?.content ?? []
     const image = content.find(part => part.type === "image_url")
     expect(image?.image_url?.url).toBe("data:image/jpeg;base64,AQID")
+  } finally {
+    await server.stop(true)
+  }
+})
+
+test("OpenAI-compatible adapter keeps DeepSeek thinking enabled by default and honors explicit overrides", async () => {
+  let body: Record<string, unknown> | undefined
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      body = await request.json() as Record<string, unknown>
+      return Response.json({ choices: [{ message: { content: '{"action":"done","summary":"ok"}' } }] })
+    },
+  })
+  const input = {
+    goal: "测试", step: 0, maxSteps: 3, remainingMs: 1000, target,
+    frame: { data: Buffer.from([1, 2, 3]), width: 10, height: 10, seq: 1, capturedAt: "now", mime: "image/jpeg" as const },
+    recentActions: [], controls: [],
+  }
+  try {
+    const adapter = resolveModelAdapter(
+      { providerID: "custom", modelID: "deepseek-flash" },
+      { baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "secret", env: {} },
+    )
+    await adapter.decide(input, new AbortController().signal)
+    expect(body?.thinking).toBeUndefined()
+    expect(body?.max_tokens).toBe(2048)
+
+    const reasoning = resolveModelAdapter(
+      { providerID: "custom", modelID: "deepseek-flash" },
+      {
+        baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "secret", env: {},
+        thinking: undefined, reasoningEffort: "none",
+      },
+    )
+    await reasoning.decide(input, new AbortController().signal)
+    expect(body?.thinking).toBeUndefined()
+    expect(body?.reasoning_effort).toBe("none")
+
+    const configured = resolveModelAdapter(
+      { providerID: "custom", modelID: "deepseek-flash" },
+      {
+        baseUrl: `http://127.0.0.1:${server.port}/v1`, apiKey: "secret", env: {},
+        thinking: { type: "enabled" },
+      },
+    )
+    await configured.decide(input, new AbortController().signal)
+    expect(body?.thinking).toEqual({ type: "enabled" })
   } finally {
     await server.stop(true)
   }

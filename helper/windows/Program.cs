@@ -176,6 +176,7 @@ internal static partial class Program
             uint? dpi = null;
             string windowClass = null;
             object windowSize = null;
+            object windowBounds = null;
             bool focused = false;
             if (window != IntPtr.Zero)
             {
@@ -193,6 +194,7 @@ internal static partial class Program
                     && rect.Right > rect.Left && rect.Bottom > rect.Top)
                 {
                     windowSize = new { width = rect.Right - rect.Left, height = rect.Bottom - rect.Top };
+                    windowBounds = new { x = rect.Left, y = rect.Top, width = rect.Right - rect.Left, height = rect.Bottom - rect.Top };
                     focused = GetForegroundWindow() == window;
                     if (focused && pixelX.HasValue && pixelY.HasValue)
                     {
@@ -204,7 +206,7 @@ internal static partial class Program
             }
             int? hostIntegrity = window == IntPtr.Zero ? null : Integrity(Process.GetCurrentProcess().Handle);
             return new { appId, pid, name, executable, started = started.ToString(), integrity = Integrity(process), hostIntegrity,
-                dpi, windowSize, windowClass, focused,
+                dpi, windowSize, windowBounds, windowClass, focused,
                 windowFound = window == IntPtr.Zero || Visible(window) };
         }
         finally { CloseHandle(process); }

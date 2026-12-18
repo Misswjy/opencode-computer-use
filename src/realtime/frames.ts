@@ -31,9 +31,11 @@ export class ProcessRealtimeFrameSource implements RealtimeFrameSource {
   private closing = false
   private started = false
 
-  constructor(private readonly client: StreamClient, options: { fps: number; maxWidth?: number }) {
+  constructor(private readonly client: StreamClient, options: { fps: number; decodeFps?: number; maxWidth?: number }) {
+    // 上游流本身已按变化推送且最高 30 fps；解码侧默认不再抽帧，避免同帧率节流抖动丢掉变化帧。
+    const decodeFps = Math.min(60, Math.max(options.decodeFps ?? 60, options.fps))
     this.bridge = new FrameBridge(client, {
-      fps: options.fps,
+      fps: decodeFps,
       maxWidth: options.maxWidth,
       quality: 6,
       onFrame: frame => this.acceptFrame(frame),
@@ -150,7 +152,9 @@ export async function createRealtimeFrameSource(input: RealtimeFrameSourceInput)
   } catch (error) {
     throw asDesktopError(error, "stream_unavailable", "无法连接视频流")
   }
-  const source = new ProcessRealtimeFrameSource(client, { fps: input.fps, maxWidth: input.maxWidth })
+  const source = new ProcessRealtimeFrameSource(client, {
+    fps: input.fps, ...(input.decodeFps !== undefined && { decodeFps: input.decodeFps }), maxWidth: input.maxWidth,
+  })
   connection.source = source
   try {
     await source.start()

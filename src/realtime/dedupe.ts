@@ -56,7 +56,7 @@ export function compareFrameSignatures(
   return { changed: true, diff: 1 }
 }
 
-/** 动态送模帧率：画面不变或模型变慢时逐步降帧，恢复变化且响应快时逐步回升。 */
+/** 动态送模帧率：模型变慢时逐步降帧，响应恢复变快后回升；画面静止不降帧，避免恢复操作时被节流卡住。 */
 export class AdaptiveFrameRate {
   private readonly maximumFps: number
   private readonly minimumFps: number
@@ -85,9 +85,7 @@ export class AdaptiveFrameRate {
   observe(changed: boolean, modelLatencyMs: number) {
     let next = this.currentFps
     const maximumInterval = 1000 / this.maximumFps
-    if (!changed) {
-      next *= 0.75
-    } else if (modelLatencyMs <= Math.max(250, maximumInterval * 1.5)) {
+    if (changed && modelLatencyMs <= Math.max(250, maximumInterval * 1.5)) {
       next *= 1.25
     } else if (modelLatencyMs > Math.max(2000, maximumInterval * 4)) {
       next *= 0.85

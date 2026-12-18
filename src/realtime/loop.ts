@@ -181,16 +181,15 @@ export class RealtimeRuntime {
     const startedAt = nowIso()
     const timeoutMs = input.timeoutMs ?? 120_000
     const maxSteps = input.maxSteps ?? 30
-    const fps = input.fps ?? 2
+    const fps = input.fps ?? 5
     const maxConsecutiveFailures = this.options.maxConsecutiveFailures ?? 2
     const verificationTimeoutMs = this.options.verificationFrameTimeoutMs ?? 2000
     const firstFrameTimeoutMs = this.options.firstFrameTimeoutMs ?? 15_000
     const dedupeEnabled = this.options.frameDedupe !== false
     const frameDiffThreshold = this.options.frameDiffThreshold ?? 0.01
-    const unchangedWaitMs = this.options.unchangedWaitMs ?? 1200
+    const unchangedWaitMs = this.options.unchangedWaitMs ?? 400
     const dynamicFps = this.options.dynamicFps !== false
     const adaptive = new AdaptiveFrameRate(fps, this.options.minDynamicFps)
-    let appliedFps = adaptive.fps
     let lastDecisionAt = 0
     let lastSentSignature: FrameSignature | undefined
     let signedSeq = -1
@@ -285,6 +284,7 @@ export class RealtimeRuntime {
           signalingUrl: session.stream.signalingUrl,
           token: session.stream.token,
           fps: adaptive.fps,
+          ...(this.options.decodeFps !== undefined && { decodeFps: this.options.decodeFps }),
           signal: controller.signal,
         })
 
@@ -393,11 +393,7 @@ export class RealtimeRuntime {
               raw = await adapter.decide(decisionInput, controller.signal)
               setRecord({ modelConnected: true })
               if (dynamicFps) {
-                const nextFps = adaptive.observe(frameChanged && !omitFrame, Date.now() - decisionStartedAt)
-                if (Math.abs(nextFps - appliedFps) >= 0.05) {
-                  appliedFps = nextFps
-                  frames.setFps?.(Math.max(0.25, nextFps))
-                }
+                adaptive.observe(frameChanged && !omitFrame, Date.now() - decisionStartedAt)
               }
             } catch (error) {
               if (controller.signal.aborted) throw error
@@ -493,25 +489,16 @@ export class RealtimeRuntime {
           else consecutiveFailures = 0
 
           // A caret or a short draft can disappear in the 32×32 dedupe thumbnail.
+          // Those paths wait for the next frame immediately; other actions let the next
+          // iteration observe the latest live frame and wait only for visible change.
           const checkDraft = unicode || (action.action === "click" && isWeChat(input.target.appId, false))
           if (checkDraft) lastSentSignature = undefined
           let verifiedSeq = currentFrame.seq
-          try {
-            const after = checkDraft ? frames.latest()?.seq ?? currentFrame.seq : currentFrame.seq
+          if (checkDraft) {
+            const after = frames.latest()?.seq ?? currentFrame.seq
             const next = await frames.waitForNext(after, verificationTimeoutMs, controller.signal)
             currentFrame = next
             verifiedSeq = next.seq
-          } catch (error) {
-            if (controller.signal.aborted || checkDraft) throw error
-            if (error instanceof DesktopError && error.code === "frame_timeout") {
-              const fallback = frames.latest()
-              if (fallback) {
-                currentFrame = fallback
-                verifiedSeq = fallback.seq
-              }
-            } else {
-              throw error
-            }
           }
           log.verifiedFrameSeq = verifiedSeq
           lastFrameSeq = Math.max(lastFrameSeq, verifiedSeq)

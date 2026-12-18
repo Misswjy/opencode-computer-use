@@ -102,7 +102,7 @@ const realtimeRunInput = z.strictObject({
   target: targetInput,
   goal: z.string().trim().min(1).max(4000).describe("用户任务描述，实时循环会持续朝该目标操作窗口直到完成或停止。"),
   model: realtimeModelInput.optional().describe("支持图像输入的模型。省略时使用插件选项 realtime.defaultModel。"),
-  fps: z.int().min(1).max(10).optional().describe("送给模型的帧率上限，默认 2。"),
+  fps: z.int().min(1).max(10).optional().describe("送给模型的帧率上限，默认 5。"),
   maxSteps: z.int().min(1).max(100).optional().describe("最多动作步数，默认 30。"),
   timeoutMs: z.int().min(1000).max(600_000).optional().describe("总超时毫秒，默认 120000。"),
   stopOn: z.enum(["done", "timeout", "maxSteps"]).optional(),
@@ -249,6 +249,39 @@ export function createDesktop(
   const mac = driver instanceof DesktopError ? process.platform === "darwin" : driver.macOS
   const streamManager = streams ?? new StreamManager({ activity })
   const realtimeRuntime = new RealtimeRuntime({ bridge: startRealtimeSession, options: realtimeOptions })
+
+  // 把窗口图像/视频帧像素动作换算成全局屏幕坐标，供活动浮层绘制虚拟指针。
+  function pointerPoint(action: InputAction, app: App) {
+    if (!("x" in action) || action.x === undefined || action.y === undefined) return
+    const bounds = app.windowBounds
+    if (!bounds) return
+    const grid = mac
+      ? windowImageSize(bounds.width, bounds.height, (app.dpi ?? 72) / 72)
+      : windowsImageSize(bounds.width, bounds.height)
+    const frame = "coordinateSpace" in action && action.coordinateSpace === "video-frame"
+      ? action.videoFrame
+      : undefined
+    const gx = frame ? action.x * grid.width / frame.width : action.x
+    const gy = frame ? action.y * grid.height / frame.height : action.y
+    if (mac) return {
+      x: bounds.x + Math.min(grid.width, Math.max(0, gx)) / grid.width * bounds.width,
+      y: bounds.y + Math.min(grid.height, Math.max(0, gy)) / grid.height * bounds.height,
+    }
+    // Windows Driver 以 DWM 外框内缩 1 像素作为窗口图像网格。
+    return {
+      x: bounds.x + 1 + Math.min(grid.width, Math.max(0, gx)) * ((bounds.width - 2) / grid.width),
+      y: bounds.y + 1 + Math.min(grid.height, Math.max(0, gy)) * ((bounds.height - 2) / grid.height),
+    }
+  }
+
+  function showPointer(action: InputAction, app: App) {
+    if (!activity || (action.tool !== "click" && action.tool !== "scroll")) return
+    const point = pointerPoint(action, app)
+    if (!point) return
+    void activity.pointer(point.x, point.y, action.tool).catch(error => {
+      console.error("[computer-use] pointer:", error)
+    })
+  }
 
   async function verifyCaptureWindow(target: Target, app: App, signal: AbortSignal) {
     const [current] = await platform.verify([app], target.windowId, signal)
@@ -433,6 +466,7 @@ export function createDesktop(
                 "该窗口没有已连接并已发送画面的视频流，无法使用 video-frame 坐标；请先启动并连接该窗口的视频流，或改用窗口截图坐标。")
             action = { ...action, videoFrame: { width: stream.width, height: stream.height } }
           }
+          showPointer(action, verified[0])
           return client.input(call.sessionID, verified[0], action, signal, focus)
         }
         if ("target" in request) {
@@ -670,6 +704,7 @@ export function createDesktop(
             inputAction.videoFrame = { width: active.width, height: active.height }
           }
           const foreground = inputAction.mode === "foreground"
+          showPointer(inputAction, verified)
           const focus = foreground && (!mac || platform.activate)
             ? async () => {
                 await activity?.hold(stream.streamId, "foreground")

@@ -41,6 +41,7 @@ const files = [
   "src/realtime/model.ts", "src/realtime/loop.ts",
   "scripts/stream-client.ts", "scripts/stream-frames.ts",
   "skills/computer-use/SKILL.md",
+  "skills/computer-use-realtime/SKILL.md",
 ]
 const parent = join(tmpdir(), "opencode")
 mkdirSync(parent, { recursive: true })

@@ -106,6 +106,8 @@ export type RealtimeFrameSourceInput = {
   signalingUrl?: string
   token?: string
   fps: number
+  /** 解码输出帧率上限（默认 60，且不低于 fps），用于动作后的画面反馈。 */
+  decodeFps?: number
   maxWidth?: number
   connectTimeoutMs?: number
   signal?: AbortSignal
@@ -220,6 +222,10 @@ export type RealtimeProviderOptions = {
   baseUrl?: string
   apiKey?: string
   apiKeyEnv?: string
+  /** 透传给接口的 `thinking` 字段；默认不发送，由模型/接口决定是否启用思考。 */
+  thinking?: unknown
+  /** 透传给接口的 `reasoning_effort` 字段；默认不发送。 */
+  reasoningEffort?: string
   headers?: Record<string, string>
   jsonMode?: boolean
   timeoutMs?: number
@@ -242,7 +248,9 @@ export type RealtimeOptions = RealtimeProviderOptions & {
   frameDedupe?: boolean
   /** 帧变化阈值（32×32 灰度平均差，约 0–1）。默认 0.01。 */
   frameDiffThreshold?: number
-  /** 画面未变化时等待变化帧的最长毫秒数。默认 1200。 */
+  /** 实时解码输出帧率上限；默认 60（流本身最高 30 fps，实际按收到的新帧解码，不额外抽帧）。 */
+  decodeFps?: number
+  /** 画面未变化时等待变化帧的最长毫秒数。默认 400。 */
   unchangedWaitMs?: number
   /** 按画面变化与模型延迟动态调整送模/解码帧率。默认 true。 */
   dynamicFps?: boolean

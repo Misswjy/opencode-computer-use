@@ -203,10 +203,14 @@ private let encoderCallback: VTCompressionOutputCallback = { refcon, _, status, 
 private final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let encoder: H264Encoder
     private let output: Output
+    private let queue: DispatchQueue
+    private let bufferLock = NSLock()
+    private var latestBuffer: CVPixelBuffer?
 
-    init(encoder: H264Encoder, output: Output) {
+    init(encoder: H264Encoder, output: Output, queue: DispatchQueue) {
         self.encoder = encoder
         self.output = output
+        self.queue = queue
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
@@ -219,7 +223,23 @@ private final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        bufferLock.lock()
+        latestBuffer = imageBuffer
+        bufferLock.unlock()
         encoder.encode(pixelBuffer: imageBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
+    // 静态画面不会产生新的 complete 帧；新接收端请求关键帧时立刻用缓存画面补发一帧。
+    func requestKeyframe() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.encoder.requestKeyframe()
+            self.bufferLock.lock()
+            let buffer = self.latestBuffer
+            self.bufferLock.unlock()
+            guard let buffer else { return }
+            self.encoder.encode(pixelBuffer: buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -315,9 +335,9 @@ func runStream(_ args: [String]) -> Never {
     configuration.showsCursor = true
     configuration.queueDepth = 5
     configuration.streamName = "opencode-computer-use"
-    let streamer = ScreenStreamer(encoder: encoder, output: output)
-    let stream = SCStream(filter: filter, configuration: configuration, delegate: streamer)
     let queue = DispatchQueue(label: "local.computer-use.stream", qos: .userInteractive)
+    let streamer = ScreenStreamer(encoder: encoder, output: output, queue: queue)
+    let stream = SCStream(filter: filter, configuration: configuration, delegate: streamer)
     do {
         try stream.addStreamOutput(streamer, type: .screen, sampleHandlerQueue: queue)
     } catch {
@@ -338,7 +358,7 @@ func runStream(_ args: [String]) -> Never {
         while let line = readLine() {
             let command = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if command == "key" {
-                encoder.requestKeyframe()
+                streamer.requestKeyframe()
             } else if command == "quit" {
                 exit(0)
             } else if command.hasPrefix("bitrate ") {

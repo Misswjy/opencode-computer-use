@@ -7,6 +7,7 @@ type UnknownRecord = Record<string, unknown>
 
 const REALTIME_OPTION_KEYS = [
   "defaultModel", "providers", "baseUrl", "apiKey", "apiKeyEnv", "jsonMode", "timeoutMs",
+  "thinking", "reasoningEffort", "decodeFps",
   "headers", "maxTokens", "temperature", "extraBody", "env",
   "modelAdapter", "modelAdapterFactory", "frameSourceFactory",
   "firstFrameTimeoutMs", "verificationFrameTimeoutMs", "maxConsecutiveFailures",

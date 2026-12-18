@@ -124,47 +124,57 @@ internal static partial class Program
         var buffer = new Windows.Storage.Streams.Buffer((uint)pixels.Length);
         bool received = false;
         using (var device = CaptureDevice())
+        using (var frameReady = new AutoResetEvent(false))
         using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device,
             DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size))
         using (var session = pool.CreateCaptureSession(item))
         using (var encoder = new Encoder(size, bounds, fps, maxWidth, maxHeight))
         {
+            pool.FrameArrived += (sender, args) =>
+            {
+                try { frameReady.Set(); } catch (ObjectDisposedException) { }
+            };
             session.IsCursorCaptureEnabled = false;
             session.StartCapture();
-            var clock = Stopwatch.StartNew();
             while (!stopping)
             {
-                long start = clock.ElapsedMilliseconds;
+                bool signaled = frameReady.WaitOne(25);
                 int owner;
                 if (window != IntPtr.Zero && (!Visible(window) || GetWindowThreadProcessId(window, out owner) == 0 || owner != pid))
                     throw new InvalidOperationException("目标窗口已关闭、隐藏或更换。");
-                using (var frame = pool.TryGetNextFrame())
+                bool changed = false;
+                if (signaled)
                 {
-                    if (frame != null)
+                    // 一次唤醒只编码最新画面，避免积压和重复编码静态帧。
+                    while (true)
                     {
-                        if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height)
-                            throw new InvalidOperationException("采集区域尺寸已改变，请重新观察并启动视频流。");
-                        var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface);
-                        using (var ready = new ManualResetEventSlim())
+                        using (var frame = pool.TryGetNextFrame())
                         {
-                            copy.Completed = delegate { ready.Set(); };
-                            ready.Wait();
-                            using (var bitmap = copy.GetResults()) bitmap.CopyToBuffer(buffer);
+                            if (frame == null) break;
+                            if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height)
+                                throw new InvalidOperationException("采集区域尺寸已改变，请重新观察并启动视频流。");
+                            var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface);
+                            using (var ready = new ManualResetEventSlim())
+                            {
+                                copy.Completed = delegate { ready.Set(); };
+                                ready.Wait();
+                                using (var bitmap = copy.GetResults()) bitmap.CopyToBuffer(buffer);
+                            }
+                            copy.Close();
+                            using (var reader = DataReader.FromBuffer(buffer)) reader.ReadBytes(pixels);
+                            received = true;
+                            changed = true;
                         }
-                        copy.Close();
-                        using (var reader = DataReader.FromBuffer(buffer)) reader.ReadBytes(pixels);
-                        received = true;
                     }
                 }
-                // Static windows may not produce a new surface. Keep the video clock moving.
-                if (received)
+                bool wantKey = Interlocked.Exchange(ref keyframe, 0) != 0;
+                // 静态窗口不主动编码重复帧；新接收端请求关键帧时用缓存画面补发一次。
+                if (received && (changed || wantKey))
                 {
                     int next = Interlocked.Exchange(ref newBitrate, 0);
                     if (next != 0) bitrate = next;
-                    encoder.Write(pixels, bitrate, Interlocked.Exchange(ref keyframe, 0) != 0);
+                    encoder.Write(pixels, bitrate, wantKey);
                 }
-                int delay = (int)(1000 / fps - (clock.ElapsedMilliseconds - start));
-                if (delay > 0) Thread.Sleep(delay);
             }
         }
     }

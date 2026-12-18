@@ -60,13 +60,14 @@ opencode --version
 
 ## 4. 安装配套技能
 
-插件目录附带 `skills/computer-use/SKILL.md`，用于约束“控件树优先、必要时截图、操作后回读”的工作流。全局安装复制到 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/computer-use`；仅项目安装则复制到项目 `.opencode/skills/computer-use`。先检查目标是否已有同名技能：内容相同则跳过；不同则向用户说明差异，确认后再更新，不要覆盖用户自定义版本。
+插件目录附带两个配套技能：`skills/computer-use/SKILL.md` 用于基础观察、按需截图和操作工作流，`skills/computer-use-realtime/SKILL.md` 用于 WebRTC 视频流、视频帧坐标和实时 Agent。全局安装复制到 `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/computer-use` 与 `.../computer-use-realtime`；仅项目安装则复制到项目 `.opencode/skills/`。先检查目标是否已有同名技能：内容相同则跳过；不同则向用户说明差异，确认后再更新，不要覆盖用户自定义版本。
 
 ```sh
 plugin_dir="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.5.0-npm/node_modules/opencode-computer-use"
 skills_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
 mkdir -p "$skills_dir"
 cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
+cp -R "$plugin_dir/skills/computer-use-realtime" "$skills_dir/"
 ```
 
 ## 5. 验证并交付
@@ -88,9 +89,9 @@ cp -R "$plugin_dir/skills/computer-use" "$skills_dir/"
    ```sh
    opencode api get /api/skill | node -e '
      const data = JSON.parse(require("node:fs").readFileSync(0, "utf8")).data
-     const skill = data.find(s => s.id === "computer-use")
-     console.log(skill?.path)
-     if (!skill) process.exitCode = 1
+     const skills = data.filter(s => s.id === "computer-use" || s.id === "computer-use-realtime")
+     console.log(JSON.stringify(skills.map(s => ({ id: s.id, path: s.path })), null, 2))
+     if (skills.length !== 2) process.exitCode = 1
    '
    ```
 

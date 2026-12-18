@@ -65,7 +65,7 @@ realtime_run({
   target: { appId, pid, windowId },
   goal: string,                    // 用户任务描述
   model: { providerID, modelID },  // 或插件配置默认模型
-  fps?: number,                    // 送给模型的帧率上限，默认 2–5
+  fps?: number,                    // 送给模型的帧率上限，默认 5
   maxSteps?: number,               // 默认 30
   timeoutMs?: number,              // 默认 120000
   stopOn?: "done" | "timeout" | "maxSteps",
@@ -171,7 +171,7 @@ realtime_run({
 
 第一版采用“轻量验证”：
 
-- 执行后等待下一帧（超时回退到最新帧）；
+- 普通动作后下一轮直接读取最新实时帧并等待可见变化，不再额外等待固定验证帧；微信草稿/短输入光标变化仍立即等待下一帧；
 - 记录帧序号/像素变化或窗口状态；
 - 把最新帧和执行结果喂回模型，由模型判断是否继续/重试/完成；
 - 对 `type` 可通过后续 `window_state` 控件值或帧草稿核对；
@@ -205,7 +205,7 @@ realtime_run({
 | `src/stream.ts` | 可选：给 `StreamManager` 增加进程内帧消费附着点或导出挂接 `StreamClient` 的连接信息；复用已有 `coordinateSpace` |
 | `index.ts` | 会话删除/插件卸载时停止活跃 run；现有 `session.idle` 清理保持，tool 阻塞期间不会误触发 |
 | `test/realtime.test.ts` | 新增：假模型适配器驱动闭环、停止清理、非法动作、超时、坐标映射、无截图断言 |
-| `README.md`、`docs/macos.md`、`docs/realtime-video-webrtc.md`、`skills/computer-use/SKILL.md` | 更新实时 run 工具与安全说明 |
+| `README.md`、`docs/macos.md`、`docs/realtime-video-webrtc.md`、`skills/computer-use-realtime/SKILL.md` | 更新实时 run 工具与安全说明 |
 
 ### 9.2 生命周期
 
@@ -228,7 +228,7 @@ realtime_run 调用
 - 仅单窗口 `target`，不支持主屏流自动操作；
 - 一个模型适配器实现；
 - 动作按平台白名单校验，见上表；
-- 默认最多 30 步、120 秒、2 fps 送模；
+- 默认最多 30 步、120 秒、5 fps 送模；
 - 不开放任意脚本、拖拽、多窗口切换、跨应用操作；
 - 不修改 OpenCode 核心。
 
@@ -259,5 +259,5 @@ realtime_run 调用
 2. **原生视频/实时 API**：当前方案用周期性 JPEG 帧；若后续改用 provider 原生视频流，只替换 `ModelAdapter`，不改 Runtime。
 3. **权限交互**：一次性授权在 OpenCode 当前权限提示体系中的呈现方式需要确认（按 `realtime_run` 工具动作还是合并进 `desktop`/`desktop_foreground` 授权）。
 4. **安全边界**：自动操作涉及发送消息、提交表单等不可逆动作，第一版是否默认禁止发送类操作，或要求任务 prompt 明确包含“允许发送”才放行？
-5. **上下文与成本**：每步传帧的成本较高，需要帧去重（画面未变化时不重复送模）、动态降帧、必要时只传最新帧。**已实现：** 运行时始终只保留最新 1 帧；`src/realtime/dedupe.ts` 用 32×32 灰度缩略图差异（解码失败回退 JPEG 字节哈希）判定画面是否变化，未变化时先等待变化帧，仍无变化则以省略图片的文本决策请求送模；`AdaptiveFrameRate` 按画面变化与模型延迟动态调整送模间隔并调用 `FrameBridge.setFps` 调整解码输出速率。阈值、等待时长、上下限及开关见 `RealtimeOptions`。
+5. **上下文与成本**：每步传帧的成本较高，需要帧去重（画面未变化时不重复送模）、动态降帧、必要时只传最新帧。**已实现：** 运行时始终只保留最新 1 帧；`src/realtime/dedupe.ts` 用 32×32 灰度缩略图差异（解码失败回退 JPEG 字节哈希）判定画面是否变化，未变化时先等待变化帧（默认 400ms），仍无变化则以省略图片的文本决策请求送模；解码默认不额外抽帧（`realtime.decodeFps`，默认 60 上限，跟随上游变化帧），不随送模帧率降低。`AdaptiveFrameRate` 仅在模型单步延迟超过 2 秒时降低送模间隔，画面静止不降帧；动作后不等待额外验证帧，由下一轮直接读取最新帧，只有微信草稿核对才等待下一帧。思考模式保持模型/接口默认启用，可用 `realtime.thinking`、`realtime.reasoningEffort` 或 `realtime.extraBody` 显式调整；默认 `max_tokens` 为 2048，避免推理占满导致动作内容为空；阈值、等待时长、上下限及开关见 `RealtimeOptions`。
 6. **前台模式**：仅微信逐字输入可在额外授权后使用前台。Windows 微信可在运行前手动置前或单独调用 `desktop_activate`；实时模型不能调用该工具，须确认 `window.focused:true` 和光标位置。每批至多 16 个 UTF-16 单元，输入中断即停止。Windows 微信点击和逐字输入后等待新帧并跳过一次画面去重，便于核对光标和短草稿。其他动作无法后台执行时停止，不自动切前台。

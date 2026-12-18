@@ -115,7 +115,7 @@ bun run build:windows
 | `desktop_stream_start` | 二选一：`target` 或 `display:"primary"`；可选 `fps`（1–30，默认 15）、`maxWidth`/`maxHeight`（偶数，最大 1280×720）、`bitrateKbps`（默认 2500）、`adaptiveBitrate`（默认 false）。返回 `streamId`、`signalingUrl`、`previewUrl`、`token`；窗口流还返回 `coordinateSpace`（帧尺寸、窗口图像网格与映射比例）。同一会话的新流会替换旧流。 |
 | `desktop_stream_status` | 可选 `streamId`。返回当前会话的视频流状态、连接状态、分辨率、当前码率、控制通道状态、实测吞吐（`throughput.sentFps`/`sentKbps`）与发送统计。 |
 | `desktop_stream_stop` | 可选 `streamId`。停止指定流或当前会话全部活跃流，释放采集进程、WebRTC 连接和本机信令端口。 |
-| `desktop_realtime_run` | 必填 `target`、`goal`，`model` 为 `{ providerID, modelID }`（可用插件选项 `realtime.defaultModel` 指定）；可选 `fps`（默认 2）、`maxSteps`（默认 30）、`timeoutMs`（默认 120000）、`background`（默认 false）。`background:true` 在授权、建流和首帧完成后返回 `{ runId, status:"running" }`，结束时向原会话注入 synthetic 结果并唤醒；默认等待结束并返回状态、步数、摘要、停止原因与动作日志。 |
+| `desktop_realtime_run` | 必填 `target`、`goal`，`model` 为 `{ providerID, modelID }`（可用插件选项 `realtime.defaultModel` 指定）；可选 `fps`（默认 5）、`maxSteps`（默认 30）、`timeoutMs`（默认 120000）、`background`（默认 false）。`background:true` 在授权、建流和首帧完成后返回 `{ runId, status:"running" }`，结束时向原会话注入 synthetic 结果并唤醒；默认等待结束并返回状态、步数、摘要、停止原因与动作日志。 |
 | `desktop_realtime_status` | 可选 `runId`；按运行返回阶段、步数、最近动作、帧序号、模型连接状态与停止原因，省略时列出当前会话的运行记录。 |
 | `desktop_realtime_stop` | 可选 `runId`；停止指定运行或当前会话全部活跃实时运行，并释放视频流、ffmpeg 解码进程与模型请求。 |
 
@@ -131,7 +131,7 @@ WebRTC 对端建立后会打开 `control` DataChannel：服务端发送 `ready`�
 
 第一版模型适配器为 OpenAI 兼容 Chat Completions 图像输入接口。凭证不落盘、不写入日志，按以下顺序读取：`realtime.providers[providerID]` 或 `realtime.{baseUrl,apiKey}`、OpenCode 已配置 provider 的 `baseURL/apiKey`（来自插件 provider inventory 与 `opencode.json`）、`OPENCODE_REALTIME_BASE_URL`/`OPENCODE_REALTIME_API_KEY`、`<PROVIDER_ID>_BASE_URL`/`<PROVIDER_ID>_API_KEY`（如 `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` 等常见 provider 密钥）。默认模型可在插件选项中配置 `realtime.defaultModel`。`background:true` 的实时运行由插件进程持有，授权、窗口流与结果唤醒均不依赖外部 shell；`session.idle` 等普通生命周期事件不会终止活跃后台运行，`session.deleted`、插件卸载或 `realtime_stop` 会统一停止并清理。微信逐字输入中断时实时运行立即停止，已投递的文字可能仍在草稿中，请先核对。其他停止条件见[实时 Agent 设计](./docs/realtime-agent-runtime.md#8-权限与安全)。
 
-为降低视觉模型成本，运行时每步只保留最新一帧 JPEG，并用 32×32 灰度缩略图差异（默认阈值 `0.01`，无法解码时回退 JPEG 字节哈希）做帧去重：画面未变化时先等待最多 `realtime.unchangedWaitMs`（默认 1200ms）的新变化帧；仍无变化则不重复向模型附图片，只发送文本状态与最近动作结果。动态帧率默认开启，画面静止或模型延迟升高时逐步降低送模频率并同步调整 `FrameBridge` 解码输出帧率（下限默认 0.5 fps），画面恢复变化且响应较快时逐步回升到请求的 `fps` 上限；可用插件选项 `realtime.frameDedupe:false`、`realtime.dynamicFps:false` 或对应阈值/等待时间选项调整。
+为降低视觉模型成本，运行时每步只保留最新一帧 JPEG，并用 32×32 灰度缩略图差异（默认阈值 `0.01`，无法解码时回退 JPEG 字节哈希）做帧去重：画面未变化时先等待最多 `realtime.unchangedWaitMs`（默认 400ms）的新变化帧；仍无变化则不重复向模型附图片，只发送文本状态与最近动作结果。视频解码不再额外抽帧，跟随画面变化帧；动作后直接读取最新帧，只有微信草稿核对才额外等待下一帧。思考模式保持模型/接口默认开启，可用 `realtime.thinking`、`realtime.reasoningEffort` 或 `realtime.extraBody` 显式调整；`max_tokens` 默认 2048，避免推理占用导致没有动作输出；动态送模帧率只在模型本身很慢时降速，画面静止不再降帧；可用 `realtime.frameDedupe:false`、`realtime.dynamicFps:false` 或对应阈值/等待时间选项调整。
 
 `src/stream-client.ts` 提供可复用的 WebRTC 订阅客户端（H.264 RTP 重组为 Annex B 访问单元、控制通道 API、帧事件与状态）；仓库附带本机 CLI：
 
@@ -147,7 +147,7 @@ bun run stream:frames "http://127.0.0.1:<port>/?token=<token>" \
 
 `src/frame-bridge.ts` 的 `FrameBridge` 接收 `StreamClient` 帧，经 `ffmpeg` 单线程低延迟解码为 JPEG（首帧立即输出、后续按 `fps` 节流，可限制最大宽度），适合把最新截图交给视觉模型或调试画面；未安装 `ffmpeg` 时可通过 `FFMPEG_PATH` 或 `--ffmpeg` 指定。输出文件也可用 `ffprobe` 检查。`StreamClient` 与 `FrameBridge` 只消费视频流与控制事件，不执行键鼠输入。
 
-仓库附带配套技能 [`skills/computer-use/SKILL.md`](./skills/computer-use/SKILL.md)，约定“控件树优先、必要时截图、操作后回读”的工作流。将 `skills/computer-use` 复制到 OpenCode 全局或项目的 `skills/` 目录即可使用，步骤见[安装配套技能](./docs/macos.md#安装配套技能)。
+仓库附带两个配套技能：基础窗口观察、按需截图和操作工作流 [`skills/computer-use/SKILL.md`](./skills/computer-use/SKILL.md)，以及 WebRTC 视频流、视频帧坐标和实时 Agent 工作流 [`skills/computer-use-realtime/SKILL.md`](./skills/computer-use-realtime/SKILL.md)。将 `skills/computer-use` 和 `skills/computer-use-realtime` 复制到 OpenCode 全局或项目的 `skills/` 目录即可使用，步骤见[安装配套技能](./docs/macos.md#安装配套技能)。
 
 ```text
 desktop_windows(app="计算器")
@@ -190,7 +190,7 @@ await tools.desktop.type({
 
 Shift 单击仅支持 `mode:"foreground"`、`modifiers:["shift"]` 和当前窗口截图的 `x,y`，不能搭配控件令牌。拖拽和多批次前台文本在 Driver 0.76.2 取消后仍会继续投递，见[前台中断验收记录](./docs/rewrite-plan.md#macos-p3-验收2026-12-16)。
 
-后台操作或窗口流显示蓝色边缘和顶部提示；前台操作和主屏观察为红色。切换工具、等待授权或会话结束时结束当前操作提示，仍在运行的视频流保留提示。主屏截图时暂时隐藏提示。
+后台操作或窗口流显示蓝色边缘和顶部提示；前台操作和主屏观察为红色。执行带像素坐标的点击或滚动时，提示浮层还会显示虚拟鼠标指针：箭头从上一个动作位置平滑移向目标并显示波纹，不移动系统真实光标、不抢焦点，也不出现在主屏截图中。切换工具、等待授权或会话结束时结束当前操作提示，仍在运行的视频流保留提示。主屏截图时暂时隐藏提示和虚拟指针。
 
 ## 打包与发布验收
 

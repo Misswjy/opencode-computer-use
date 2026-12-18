@@ -5,6 +5,51 @@ private final class GlowWindow: NSWindow {
     override var canBecomeMain: Bool { false }
 }
 
+private final class CursorWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class CursorView: NSView {
+    let tip = NSPoint(x: 40, y: 88)
+    var foreground = false { didSet { if oldValue != foreground { needsDisplay = true } } }
+    var ripple: CGFloat = -1 { didSet { if oldValue != ripple { needsDisplay = true } } }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let accent = foreground
+            ? NSColor(calibratedRed: 1, green: 0.32, blue: 0.32, alpha: 1)
+            : NSColor(calibratedRed: 0.25, green: 0.65, blue: 1, alpha: 1)
+        if ripple >= 0 && ripple <= 1 {
+            let radius = 5 + ripple * 24
+            context.setStrokeColor(accent.withAlphaComponent((1 - ripple) * 0.9).cgColor)
+            context.setLineWidth(2.5)
+            context.strokeEllipse(in: CGRect(
+                x: tip.x - radius, y: tip.y - radius, width: radius * 2, height: radius * 2,
+            ))
+        }
+        let path = NSBezierPath()
+        path.move(to: tip)
+        path.line(to: NSPoint(x: tip.x, y: tip.y - 24))
+        path.line(to: NSPoint(x: tip.x + 6, y: tip.y - 18))
+        path.line(to: NSPoint(x: tip.x + 13, y: tip.y - 32))
+        path.line(to: NSPoint(x: tip.x + 19, y: tip.y - 29))
+        path.line(to: NSPoint(x: tip.x + 12, y: tip.y - 15))
+        path.line(to: NSPoint(x: tip.x + 21, y: tip.y - 15))
+        path.close()
+        context.saveGState()
+        context.setShadow(offset: CGSize(width: 0, height: -2), blur: 4, color: NSColor.black.withAlphaComponent(0.45).cgColor)
+        context.setFillColor(NSColor(calibratedWhite: 0.08, alpha: 0.95).cgColor)
+        path.fill()
+        context.restoreGState()
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        context.setLineWidth(2)
+        path.stroke()
+    }
+}
+
 private final class GlowView: NSView {
     var mode = "off" {
         didSet { if oldValue != mode { needsDisplay = true } }
@@ -71,6 +116,115 @@ private final class Glow: NSObject, NSApplicationDelegate {
     var alpha = 0.0
     var timer: Timer?
     var renewed = ProcessInfo.processInfo.systemUptime
+    var cursorWindow: CursorWindow?
+    var cursorView: CursorView?
+    var pointerTimer: Timer?
+    var pointerCurrent: NSPoint?
+    var pointerStart = NSPoint.zero
+    var pointerTarget = NSPoint.zero
+    var pointerStartedAt: TimeInterval = 0
+    let pointerDuration: TimeInterval = 0.16
+    var rippleStartedAt: TimeInterval = -1
+
+    private func quartzPoint(_ x: Double, _ y: Double) -> NSPoint {
+        let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main ?? NSScreen.screens.first
+        let height = primary?.frame.height ?? 0
+        return NSPoint(x: CGFloat(x), y: height - CGFloat(y))
+    }
+
+    private func ensureCursorWindow() {
+        if cursorWindow != nil { return }
+        let size = NSSize(width: 128, height: 128)
+        let window = CursorWindow(
+            contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false,
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.level = .screenSaver
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let view = CursorView(frame: NSRect(origin: .zero, size: size))
+        window.contentView = view
+        cursorWindow = window
+        cursorView = view
+    }
+
+    private func positionPointer() {
+        guard let point = pointerCurrent, let window = cursorWindow, let view = cursorView else { return }
+        window.setFrameOrigin(NSPoint(x: point.x - view.tip.x, y: point.y - view.tip.y))
+    }
+
+    private func startPointerTimer() {
+        guard pointerTimer == nil else { return }
+        pointerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.pointerTick()
+        }
+    }
+
+    private func hidePointer() {
+        pointerTimer?.invalidate()
+        pointerTimer = nil
+        cursorWindow?.orderOut(nil)
+        pointerCurrent = nil
+        pointerStartedAt = 0
+        rippleStartedAt = -1
+    }
+
+    private func handlePointer(_ command: String) {
+        let parts = command.split(separator: " ")
+        guard parts.count == 4, let x = Double(parts[1]), let y = Double(parts[2]) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let target = quartzPoint(x, y)
+        if let current = pointerCurrent {
+            pointerStart = current
+            pointerTarget = target
+            pointerStartedAt = now
+            rippleStartedAt = -1
+        } else {
+            pointerCurrent = target
+            pointerStartedAt = 0
+            rippleStartedAt = now
+        }
+        ensureCursorWindow()
+        cursorView?.foreground = mode == "foreground"
+        cursorView?.ripple = -1
+        positionPointer()
+        cursorWindow?.alphaValue = alpha > 0 ? alpha : (mode == "foreground" ? 0.85 : 0.6)
+        cursorWindow?.orderFrontRegardless()
+        startPointerTimer()
+    }
+
+    private func pointerTick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if pointerStartedAt > 0 {
+            let progress = min(1, max(0, (now - pointerStartedAt) / pointerDuration))
+            let eased = 1 - pow(1 - progress, 3)
+            pointerCurrent = NSPoint(
+                x: pointerStart.x + (pointerTarget.x - pointerStart.x) * CGFloat(eased),
+                y: pointerStart.y + (pointerTarget.y - pointerStart.y) * CGFloat(eased),
+            )
+            positionPointer()
+            if progress >= 1 {
+                pointerCurrent = pointerTarget
+                pointerStartedAt = 0
+                rippleStartedAt = now
+            }
+        }
+        if rippleStartedAt >= 0 {
+            let progress = (now - rippleStartedAt) / 0.38
+            if progress <= 1 {
+                cursorView?.ripple = CGFloat(progress)
+                return
+            }
+            rippleStartedAt = -1
+            cursorView?.ripple = -1
+        }
+        if pointerStartedAt == 0 && rippleStartedAt < 0 {
+            pointerTimer?.invalidate()
+            pointerTimer = nil
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         DispatchQueue.global().async {
@@ -98,8 +252,13 @@ private final class Glow: NSObject, NSApplicationDelegate {
             mode = "off"
             alpha = 0
             windows.forEach { $0.orderOut(nil) }
+            hidePointer()
             timer?.invalidate()
             timer = nil
+            return
+        }
+        if command.hasPrefix("pointer ") {
+            handlePointer(command)
             return
         }
         mode = command
@@ -125,6 +284,8 @@ private final class Glow: NSObject, NSApplicationDelegate {
             window.alphaValue = alpha
             if !window.isVisible { window.orderFrontRegardless() }
         }
+        cursorView?.foreground = mode == "foreground"
+        cursorWindow?.alphaValue = alpha
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in self.tick() }
         }
@@ -145,6 +306,7 @@ private final class Glow: NSObject, NSApplicationDelegate {
         alpha += (brightness - alpha) * 0.35
         if alpha < 0.02 { update("hide") }
         for window in windows { window.alphaValue = alpha }
+        cursorWindow?.alphaValue = alpha
     }
 }
 

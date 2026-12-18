@@ -33,6 +33,10 @@ const running = identity.extend({
   dpi: z.number().positive().nullish(),
   windowClass: z.string().min(1).nullish(),
   windowSize: z.object({ width: z.number().positive(), height: z.number().positive() }).nullish(),
+  windowBounds: z.object({
+    x: z.number(), y: z.number(),
+    width: z.number().positive(), height: z.number().positive(),
+  }).nullish(),
 })
 
 export type Identity = z.infer<typeof identity>

@@ -190,6 +190,7 @@ func verify(_ pid: pid_t, window: String?) -> [String: Any]? {
     if let bounds = record[kCGWindowBounds as String] as? [String: Any],
        let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), !rect.isEmpty {
         info["windowSize"] = ["width": rect.width, "height": rect.height]
+        info["windowBounds"] = ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
         if let dpi = windowDPI(rect) {
             info["dpi"] = dpi
         }

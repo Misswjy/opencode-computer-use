@@ -52,8 +52,8 @@ FFmpeg 由用户单独安装，源码包不包含 FFmpeg、原生二进制文件
 
 - `desktop` 按应用授权，覆盖启动、控件树、单窗口截图、后台输入、窗口视频和单窗口实时 Agent。已有授权同样生效。经典应用按 `win32:exe:<绝对路径>`，打包应用按 `win32:aumid:<AppUserModelID>` 区分。手写路径匹配规则时用 `/` 分隔目录；传给工具的 `target` 始终原样保留。
 - `desktop_foreground` 是前台操作的额外授权，会使用真实键鼠。前台期间请暂停操作。`desktop_display` 独立授权主屏截图和视频，可能包含其他应用。非交互 `opencode run` 会自动拒绝 `ask`。
-- 后台操作及窗口流显示蓝色边缘和提示，前台操作及主屏流显示红色。提示窗口不接收输入，主屏截图时暂时隐藏。Windows 可能另外显示系统采集边框。
-- 配套技能位于 `skills/computer-use/SKILL.md`。可将 `computer-use` 目录复制到 `$HOME\.config\opencode\skills\` 或项目的 `.opencode\skills\`，已有同名技能时先合并修改。
+- 后台操作及窗口流显示蓝色边缘和提示，前台操作及主屏流显示红色。带像素坐标的点击或滚动会在提示浮层上显示虚拟鼠标指针的移动与波纹，不移动系统真实光标；提示窗口和虚拟指针都不接收输入，主屏截图时暂时隐藏，Windows 视频采集会排除它们。Windows 可能另外显示系统采集边框。
+- 配套技能位于 `skills/computer-use/SKILL.md`（基础窗口、按需截图和操作）和 `skills/computer-use-realtime/SKILL.md`（视频流、视频帧坐标和实时 Agent）。可将这两个目录复制到 `$HOME\.config\opencode\skills\` 或项目的 `.opencode\skills\`，已有同名技能时先合并修改。
 
 ## 3. 首次验证与限制
 

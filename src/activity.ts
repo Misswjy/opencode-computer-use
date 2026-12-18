@@ -4,18 +4,24 @@ import { DesktopError } from "./errors"
 import { binary } from "./helper"
 
 type Mode = "background" | "foreground"
-type Command = Mode | "off" | "hide" | "renew"
+type PointerKind = "click" | "scroll" | "move"
+type Command = Mode | "off" | "hide" | "renew" | `pointer ${number} ${number} ${PointerKind}`
 
 function openGlow() {
   const child = spawn(binary, ["glow"], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
   const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
   child.on("error", error => console.error("[computer-use] glow:", error.message))
   child.stdin.on("error", () => child.kill())
+  let tail: Promise<void> = Promise.resolve()
   return {
-    async send(command: Command) {
-      child.stdin.write(`${command}\n`)
-      if ((await replies.next()).value !== command)
-        throw new DesktopError("helper_failed", "桌面提示未就绪，请重新构建当前平台的 helper。")
+    send(command: Command) {
+      const task = tail.then(async () => {
+        child.stdin.write(`${command}\n`)
+        if ((await replies.next()).value !== command)
+          throw new DesktopError("helper_failed", "桌面提示未就绪，请重新构建当前平台的 helper。")
+      })
+      tail = task.catch(() => {})
+      return task
     },
     close() { child.stdin.end() },
   }
@@ -71,6 +77,13 @@ export class Activity {
 
   async end(sessionID: string) {
     if (this.phases.delete(sessionID)) await this.render()
+  }
+
+  /** 在活动提示浮层上显示虚拟鼠标移动与点击/滚动波纹；不阻塞实际输入。 */
+  async pointer(x: number, y: number, kind: PointerKind = "move") {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
+    if (!this.glow || this.shown === "off" || this.shown === "hide") return
+    await this.glow.send(`pointer ${Math.round(x)} ${Math.round(y)} ${kind}` as Command)
   }
 
   async before({ sessionID, tool }: { sessionID: string; tool: string }) {

@@ -17,6 +17,8 @@ type ResolvedProviderConfig = {
   timeoutMs: number
   maxTokens: number
   temperature?: number
+  thinking?: unknown
+  reasoningEffort?: string
   extraBody?: Record<string, unknown>
 }
 
@@ -94,9 +96,15 @@ export function resolveProviderConfig(providerID: string, options: RealtimeOptio
     headers,
     jsonMode: provider.jsonMode ?? options.jsonMode ?? true,
     timeoutMs: provider.timeoutMs ?? options.timeoutMs ?? 30_000,
-    maxTokens: provider.maxTokens ?? options.maxTokens ?? 400,
+    maxTokens: provider.maxTokens ?? options.maxTokens ?? 2048,
     ...(provider.temperature ?? options.temperature) !== undefined && {
       temperature: provider.temperature ?? options.temperature,
+    },
+    ...(provider.thinking ?? options.thinking) !== undefined && {
+      thinking: provider.thinking ?? options.thinking,
+    },
+    ...(provider.reasoningEffort ?? options.reasoningEffort) !== undefined && {
+      reasoningEffort: provider.reasoningEffort ?? options.reasoningEffort,
     },
     ...(provider.extraBody ?? options.extraBody) && {
       extraBody: provider.extraBody ?? options.extraBody,
@@ -114,13 +122,13 @@ function systemPrompt(appId: string) {
 Windows 优先用控件令牌点击，Chromium 窗口不能后台点击。按键仅支持控件单键。只在用户明确要求替换整个控件值时使用 set_value。
 ${wechat ? `{"action":"type","method":"unicode","text":"要输入的文字"}
 仅在 window.focused 为 true 且当前画面确认目标和输入光标时，才可在微信前台逐字输入，省略 elementToken。窗口不在前台时停止并请用户置前。` : "不支持插入文本。"}`
-    : `{"thought":"简短理由","action":"scroll","x":123,"y":456,"direction":"up|down|left|right","by":"line|page"}
-{"thought":"简短理由","action":"type","text":"要输入的文字","elementToken":"编辑控件令牌"}
-{"thought":"简短理由","action":"key","combo":"cmd+t","elementToken":"可选控件令牌"}`
+    : `{"action":"scroll","x":123,"y":456,"direction":"up|down|left|right","by":"line|page"}
+{"action":"type","text":"要输入的文字","elementToken":"编辑控件令牌"}
+{"action":"key","combo":"cmd+t","elementToken":"可选控件令牌"}`
   return `你是一个在 ${windows ? "Windows" : "macOS"} 上操作单个桌面窗口的实时 Agent。每一步你会收到窗口最新视频帧和最近动作结果。
-你只能输出一个 JSON 对象，不要 Markdown、代码块或额外文字。
+你只能输出一个 JSON 对象，不要 Markdown、代码块或额外文字；不要输出 thought、分析过程或未列出的字段。
 允许的动作：
-{"thought":"简短理由","action":"click","x":123,"y":456}
+{"action":"click","x":123,"y":456}
 ${actions}
 {"thought":"简短理由","action":"wait","ms":500}
 {"action":"done","summary":"实际完成情况摘要"}
@@ -195,6 +203,8 @@ export class OpenAICompatibleModelAdapter implements ModelAdapter {
       ...(this.config.jsonMode && { response_format: { type: "json_object" } }),
       ...(this.config.maxTokens > 0 && { max_tokens: this.config.maxTokens }),
       ...(this.config.temperature !== undefined && { temperature: this.config.temperature }),
+      ...(this.config.reasoningEffort !== undefined && { reasoning_effort: this.config.reasoningEffort }),
+      ...(this.config.thinking !== undefined && { thinking: this.config.thinking }),
       ...(this.config.extraBody ?? {}),
     }
     const headers: Record<string, string> = {
