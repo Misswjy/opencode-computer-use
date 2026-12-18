@@ -101,7 +101,7 @@ const realtimeModelInput = z.strictObject({
 const realtimeRunInput = z.strictObject({
   target: targetInput,
   goal: z.string().trim().min(1).max(4000).describe("用户任务描述，实时循环会持续朝该目标操作窗口直到完成或停止。"),
-  model: realtimeModelInput.optional().describe("支持图像输入的模型。省略时使用插件选项 realtime.defaultModel。"),
+  model: realtimeModelInput.optional().describe("支持图像输入的模型。省略时使用当前对话模型，解析失败后回退插件选项 realtime.defaultModel。"),
   fps: z.int().min(1).max(10).optional().describe("送给模型的帧率上限，默认 5。"),
   maxSteps: z.int().min(1).max(100).optional().describe("最多动作步数，默认 30。"),
   timeoutMs: z.int().min(1000).max(600_000).optional().describe("总超时毫秒，默认 120000。"),
@@ -248,7 +248,7 @@ export function createDesktop(
   const stop = new AbortController()
   const mac = driver instanceof DesktopError ? process.platform === "darwin" : driver.macOS
   const streamManager = streams ?? new StreamManager({ activity })
-  const realtimeRuntime = new RealtimeRuntime({ bridge: startRealtimeSession, options: realtimeOptions })
+  const realtimeRuntime = new RealtimeRuntime({ bridge: startRealtimeSession, options: realtimeOptions, hooks: realtimeHooks })
 
   // 把窗口图像/视频帧像素动作换算成全局屏幕坐标，供活动浮层绘制虚拟指针。
   function pointerPoint(action: InputAction, app: App) {
@@ -637,6 +637,8 @@ export function createDesktop(
     const [captured] = await platform.verify(apps, target.windowId, opSignal)
     checkCancelled(opSignal)
     const stream = await streamManager.start({ sessionID: call.sessionID, source: windowSource(target, captured) })
+    // 独立 Driver 会话：外部 window_state/其他工具读取同一窗口时不会替换实时运行的快照。
+    const driverSessionID = `${call.sessionID}:realtime:${runId}`
 
     const readResultJson = (result: { content?: unknown }) => {
       let text: string | undefined
@@ -669,7 +671,7 @@ export function createDesktop(
         checkCancelled(combined)
         return withDesktopLock(combined, async () => {
           const verified = await verifyCaptureWindow(target, captured, combined)
-          const result = await driver.windowState(call.sessionID, verified, {
+          const result = await driver.windowState(driverSessionID, verified, {
             target, includeTree: true, includeScreenshot: false,
           }, combined)
           checkCancelled(combined)
@@ -714,7 +716,7 @@ export function createDesktop(
             : undefined
           let result
           try {
-            result = await driver.input(call.sessionID, verified, inputAction, combined, focus)
+            result = await driver.input(driverSessionID, verified, inputAction, combined, focus)
           } catch (error) {
             if (combined.aborted || (error instanceof DesktopError && error.code === "cancelled")) throw error
             if (error instanceof DesktopError) {
@@ -751,6 +753,7 @@ export function createDesktop(
         if (closed) return
         closed = true
         await streamManager.stop(call.sessionID, stream.streamId).catch(() => {})
+        await driver.endSession(driverSessionID).catch(() => {})
       },
     }
   }
@@ -765,9 +768,6 @@ export function createDesktop(
         const parsed = realtimeRunInput.safeParse(input)
         if (!parsed.success) throw new DesktopError("invalid_arguments", parsed.error.issues[0].message)
         const request = parsed.data
-        const model = request.model ?? realtimeOptions?.defaultModel
-        if (!model)
-          throw new DesktopError("invalid_arguments", "需要提供 model，或配置插件选项 realtime.defaultModel。")
         const runCall = {
           sessionID: call.sessionID,
           agent: call.agent,
@@ -775,11 +775,23 @@ export function createDesktop(
           id: call.id,
           signal: request.background ? new AbortController().signal : call.signal,
         }
+        let model = request.model
+        if (!model) {
+          try {
+            model = await realtimeHooks?.resolveModel?.(runCall)
+          } catch (error) {
+            console.error("[computer-use] 解析当前对话模型失败", error)
+          }
+          model ??= realtimeOptions?.defaultModel
+        }
+        if (!model)
+          throw new DesktopError("invalid_arguments", "无法确定当前对话模型，请显式提供 model，或配置插件选项 realtime.defaultModel。")
+        const runtimeInput = { ...request, model }
         if (!request.background) {
-          const result = await realtimeRuntime.run(runCall, { ...request, model })
+          const result = await realtimeRuntime.run(runCall, runtimeInput)
           return { content: JSON.stringify(result) }
         }
-        const handle = realtimeRuntime.start(runCall, { ...request, model })
+        const handle = realtimeRuntime.start(runCall, runtimeInput)
         const outcome = await Promise.race([
           handle.ready.then(() => ({ kind: "ready" as const })),
           handle.done.then(
@@ -893,7 +905,7 @@ export function createDesktop(
       })
       editor.add({
         name: "realtime_run", options,
-        description: "对指定窗口持续观察、调用视觉模型、按白名单操作并验证。background:true 时授权、建流和首帧完成后返回 runId，结束时唤醒原会话；默认等待结果。启动时申请 desktop 授权，微信另需 desktop_foreground 才能逐字输入，Windows 微信须先置前。其余动作在后台执行。Windows 需要含 libx264 的 ffmpeg，支持点击、UIA 翻页、单键、显式整值替换、等待和结束。默认最多 30 步、120 秒、2 fps，自动去重降帧。返回状态、摘要、停止原因与动作日志。",
+        description: "对指定窗口持续观察、调用视觉模型、按白名单操作并验证。model 省略时默认使用当前对话模型。background:true 时授权、建流和首帧完成后返回 runId，结束时唤醒原会话；默认等待结果。启动时申请 desktop 授权，微信另需 desktop_foreground 才能逐字输入，Windows 微信须先置前。其余动作在后台执行。Windows 需要含 libx264 的 ffmpeg，支持点击、UIA 翻页、单键、显式整值替换、等待和结束。默认最多 30 步、120 秒、2 fps，自动去重降帧。返回状态、摘要、停止原因与动作日志。",
         input: z.toJSONSchema(realtimeRunInput, { target: "draft-7" }),
         execute: (input, call) => executeRealtime("realtime_run", input, call),
       })
@@ -949,6 +961,14 @@ export function createDesktop(
 
     async hasActiveRealtime(id: string) {
       return Boolean(realtimeRuntime.store.active(id).length)
+    },
+
+    realtimeRuns(sessionID?: string) {
+      return realtimeRuntime.active(sessionID)
+    },
+
+    async realtimeStopRpc(sessionID: string, runId?: string) {
+      return await realtimeRuntime.stop(sessionID, runId)
     },
 
     async endSession(id: string, force = false) {

@@ -64,7 +64,7 @@ OpenCode 会话
 realtime_run({
   target: { appId, pid, windowId },
   goal: string,                    // 用户任务描述
-  model: { providerID, modelID },  // 或插件配置默认模型
+  model: { providerID, modelID },  // 可省略：默认当前对话模型，再回退到 realtime.defaultModel
   fps?: number,                    // 送给模型的帧率上限，默认 5
   maxSteps?: number,               // 默认 30
   timeoutMs?: number,              // 默认 120000
@@ -137,7 +137,7 @@ realtime_run({
 ### 5.3 模型接入方式
 
 - 第一版提供 `ModelAdapter` 接口与一个具体提供商实现（建议直接用支持图像输入的低延迟 HTTP API，避免每次动作都开一个 OpenCode 子会话）；
-- 插件配置或工具参数指定 `providerID/modelID`；凭证复用插件上下文可用的 provider credential，不落盘、不进日志；
+- 模型解析顺序：显式工具参数 `providerID/modelID`、当前对话模型、插件配置 `realtime.defaultModel`；凭证复用插件上下文可用的 provider credential，不落盘、不进日志；
 - 适配器负责图片编码（JPEG base64 / provider 文件格式）、超时、取消信号、结构化输出解析；
 - 后续可扩展原生视频/实时 API 适配器，不改变 Runtime 与 ActionExecutor。
 
@@ -185,7 +185,7 @@ realtime_run({
 - 授权范围绑定 `sessionID` + `target` + `runId`；不跨窗口、不跨应用；
 - 后台操作为默认；如需前台模式，仍需单独 `desktop_foreground` 授权，并明确说明会操作真实鼠标键盘；
 - 每次动作前检查敏感应用、窗口身份、窗口可见性、坐标边界、动作白名单；
-- 运行中 UI/活动指示保持可见（复用 `Activity` 蓝色光晕表示后台观察/操作）；
+- 运行中 UI/活动指示保持可见（复用 `Activity` 蓝色光晕表示后台观察/操作）；Desktop 通过 `rpc.computer-use.changed` 事件在会话输入框上方显示后台实时运行胶囊、步数和停止菜单；
 - 强制停止条件：tool `signal` 取消、`realtime_stop`、超时、`maxSteps`、窗口关闭/变化、敏感应用、连续失败；
 - 动作日志只记录动作类型、参数摘要和结果，不记录密码/敏感字段。
 

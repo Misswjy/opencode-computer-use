@@ -1,0 +1,7 @@
+id = "computer-use"
+name = "Computer Use"
+version = "0.5.1"
+contract = "1.21"
+description = "Shows background computer-use realtime runs in the composer and lets you stop them."
+entry = "init.js"
+capabilities = ["server-write"]

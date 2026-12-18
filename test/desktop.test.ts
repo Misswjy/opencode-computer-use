@@ -762,6 +762,7 @@ test("Windows checks the authorized HWND class before token and pixel clicks, ev
 
 test("video-frame pixel coordinates refresh from a tree-only snapshot and map onto the window image grid", async () => {
   const callTool = mock(async (_name: string, _args: string) => reply({ effect: "unverifiable" }))
+  const windowStates: GetWindowStateInput[] = []
   type ActiveStream = {
     streamId: string; phase: string; width: number; height: number; connected: boolean; framesSent: number
   }
@@ -771,11 +772,26 @@ test("video-frame pixel coordinates refresh from a tree-only snapshot and map on
   const streams = {
     activeWindowStream, async endSession() {}, async dispose() {},
   } as unknown as Parameters<typeof createDesktop>[5]
-  const { call, assert } = fixture({ callTool }, true, [], undefined, false, streams)
+  const { call, assert } = fixture({
+    callTool,
+    async getWindowState(input) {
+      windowStates.push(input)
+      const result = state(input)
+      if (input.includeScreenshot && input.includeAccessibilityTree === false) {
+        result.screenshotWidth = 533
+        result.screenshotHeight = 400
+      }
+      return result
+    },
+  }, true, [], undefined, false, streams)
   const tree = data(await call("window_state", { target }))
   const base = { target, snapshotId: tree.snapshotId, coordinateSpace: "video-frame" }
   expect(data(await call("click", { ...base, x: 160, y: 90 }))).toMatchObject({ mode: "background", effect: "unverifiable" })
   expect(callTool).toHaveBeenCalledTimes(1)
+  // macOS 的 Driver 像素点击同样需要会话内截图上下文；树读取后只在本机补取定位图，不改变模型看到的快照。
+  expect(windowStates).toHaveLength(2)
+  expect(windowStates[0]).toMatchObject({ includeAccessibilityTree: true, includeScreenshot: false })
+  expect(windowStates[1]).toMatchObject({ includeAccessibilityTree: false, includeScreenshot: true })
   const [name, json] = callTool.mock.calls[0]
   expect(name).toBe("click")
   // 窗口 400×300 @96dpi -> 533×400 窗口图像网格；640×360 视频帧中心映射到 (133,100)。
@@ -791,6 +807,8 @@ test("video-frame pixel coordinates refresh from a tree-only snapshot and map on
   expect(data(await call("click", { target, snapshotId: fresh.snapshotId, coordinateSpace: "video-frame", elementToken })).code).toBe("invalid_arguments")
   expect(data(await call("click", { target, snapshotId: fresh.snapshotId, x: 1, y: 1 })).code).toBe("coordinate_mismatch")
   expect(callTool).toHaveBeenCalledTimes(1)
+  expect(windowStates).toHaveLength(3)
+  expect(windowStates.filter(input => input.includeScreenshot)).toHaveLength(1)
 
   activeWindowStream.mockReturnValueOnce({
     streamId: "stream-1", phase: "waiting", width: 640, height: 360, connected: false, framesSent: 0,

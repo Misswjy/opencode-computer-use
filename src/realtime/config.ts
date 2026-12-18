@@ -10,7 +10,7 @@ const REALTIME_OPTION_KEYS = [
   "thinking", "reasoningEffort", "decodeFps",
   "headers", "maxTokens", "temperature", "extraBody", "env",
   "modelAdapter", "modelAdapterFactory", "frameSourceFactory",
-  "firstFrameTimeoutMs", "verificationFrameTimeoutMs", "maxConsecutiveFailures",
+  "firstFrameTimeoutMs", "verificationFrameTimeoutMs", "verificationSettleMs", "maxConsecutiveFailures",
   "frameDedupe", "frameDiffThreshold", "unchangedWaitMs", "dynamicFps", "minDynamicFps",
 ]
 

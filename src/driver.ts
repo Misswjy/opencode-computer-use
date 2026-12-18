@@ -369,7 +369,7 @@ export class DesktopDriver {
     const { target, snapshotId, mode = "background" } = action
     let snapshot = this.snapshot(id, app, target.windowId, snapshotId)
     const session = this.sessions.get(id)!
-    let refreshWindowsFrame = false
+    let refreshFrame = false
     if ((action.tool === "click" || action.tool === "scroll") && action.coordinateSpace === "video-frame") {
       const frame = action.videoFrame
       const grid = snapshot.image ?? snapshot.windowGrid
@@ -380,7 +380,7 @@ export class DesktopDriver {
       const x = Math.min(grid.width - 1, Math.max(0, Math.round(action.x * grid.width / frame.width)))
       const y = Math.min(grid.height - 1, Math.max(0, Math.round(action.y * grid.height / frame.height)))
       const { coordinateSpace: _space, ...rest } = action
-      refreshWindowsFrame = !this.macOS && !snapshot.image
+      refreshFrame = !snapshot.image
       action = { ...rest, x, y }
       snapshot = { ...snapshot, image: { ...grid, coordinateSpace: "window-image" } }
     }
@@ -404,9 +404,9 @@ export class DesktopDriver {
     // The WeChat Unicode helper uses focused window-scoped key events without Driver geometry scaling.
     if (call.name !== "unicode" && (!app.windowSize || !snapshot.size || app.dpi == null))
       throw new DesktopError("window_geometry_unavailable", "无法核对窗口尺寸或所在屏幕的 DPI，窗口可能被移出屏幕、隐藏或最小化。请停止输入并请用户把窗口移回屏幕后重新观察，不要重复读取同一窗口。")
-    // Windows 0.76.2 clears its native screenshot context on a tree-only read. Refresh just
-    // that context for a video pixel; the image is never published or sent to the model.
-    if (refreshWindowsFrame) {
+    // Driver 0.76.2 在树读取后不保证保留原生截图上下文（macOS 与 Windows 均如此）。
+    // 帧像素动作前按需在本机补取一张定位图，恢复驱动上下文；这张图不返回也不送给模型。
+    if (refreshFrame) {
       const frame = await this.client.getWindowState({
         pid: app.pid, windowId: BigInt(target.windowId), session: session.name,
         includeAccessibilityTree: false, includeScreenshot: true, maxImageDimension: MAX_DIMENSION,

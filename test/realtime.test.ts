@@ -401,8 +401,12 @@ test("realtime_run clicks video-frame coordinates, types, and uses fresh screens
       notice: expect.stringContaining("持续观察"),
     }),
   }))
-  expect(f.windowStateInputs.length).toBeGreaterThanOrEqual(2)
-  expect(f.windowStateInputs.every(input => input.includeScreenshot === false)).toBe(true)
+  const observations = f.windowStateInputs.filter(input => input.includeAccessibilityTree !== false)
+  expect(observations.length).toBeGreaterThanOrEqual(2)
+  expect(observations.every(input => input.includeScreenshot === false)).toBe(true)
+  const refreshes = f.windowStateInputs.filter(input => input.includeAccessibilityTree === false)
+  expect(refreshes).toHaveLength(1)
+  expect(refreshes[0]).toMatchObject({ includeScreenshot: true })
 
   expect(f.callTool).toHaveBeenCalledTimes(2)
   const [clickName, clickJson] = f.callTool.mock.calls[0]!
@@ -509,6 +513,101 @@ test("Windows WeChat realtime verifies the draft with a fresh frame even when th
   expect(f.postUnicode).toHaveBeenCalledWith(windowsChat.pid, target.windowId, chatType.text, expect.any(AbortSignal))
   expect(f.activate).not.toHaveBeenCalled()
   expect(f.callTool).not.toHaveBeenCalled()
+  await f.desktop.dispose()
+})
+
+test("Windows WeChat realtime guards duplicate Unicode input instead of retyping in a loop", async () => {
+  const f = fixture({
+    app: windowsChat,
+    windowState: input => ({ ...state(input), elements: [], observations: [], degraded: true }),
+    decisions: [chatType, chatType, { action: "done", summary: "已核对草稿" }],
+    postUnicode: mock(async () => ({ posted: 3 })),
+    realtime: { verificationSettleMs: 0 },
+  })
+  const result = data(await f.call("realtime_run", chatRun))
+  expect(result).toMatchObject({ status: "done", steps: 2 })
+  expect(result.actions[0]).toMatchObject({ action: "type", result: "unverifiable" })
+  expect(result.actions[1]).toMatchObject({ action: "type", result: "refused", code: "duplicate_input" })
+  expect(f.postUnicode).toHaveBeenCalledTimes(1)
+  expect(f.modelInputs.at(-1)!.recentActions.at(-1)).toMatchObject({ code: "duplicate_input" })
+  await f.desktop.dispose()
+})
+
+test("realtime actions keep their own driver snapshots when another tool observes the same window", async () => {
+  const f: ReturnType<typeof fixture> = fixture({
+    decisions: [
+      async () => {
+        await f.call("window_state", { target })
+        return { action: "type", text: "你好", elementToken: "s00000001:0" }
+      },
+      { action: "done", summary: "完成输入" },
+    ],
+  })
+  const result = data(await f.call("realtime_run", {
+    target, goal: "输入你好", model, maxSteps: 5, timeoutMs: 5000,
+  }))
+  expect(result).toMatchObject({ status: "done", steps: 1 })
+  expect(result.actions[0]).toMatchObject({ action: "type", result: "unverifiable" })
+  expect(f.callTool).toHaveBeenCalledTimes(1)
+  expect(f.callTool.mock.calls[0]![0]).toBe("type_text")
+  await f.desktop.dispose()
+})
+
+test("background realtime_run emits state updates and exposes active runs for UI RPC", async () => {
+  const pending = Promise.withResolvers<unknown>()
+  const updates: Array<{ runId: string; phase: string; steps: number; status?: string }> = []
+  const f = fixture({
+    decisions: [() => pending.promise],
+    hooks: {
+      onRealtimeUpdate(notice) {
+        updates.push({
+          runId: notice.runId, phase: notice.record.phase, steps: notice.record.steps, status: notice.record.status,
+        })
+      },
+    },
+  })
+  const started = data(await f.call("realtime_run", {
+    target, goal: "持续观察", model, timeoutMs: 5000, background: true,
+  }, "session-C"))
+  expect(updates.at(-1)).toMatchObject({ runId: started.runId, phase: "running", steps: 0 })
+  expect(f.desktop.realtimeRuns("session-C")).toEqual([
+    expect.objectContaining({ runId: started.runId, phase: "running", steps: 0 }),
+  ])
+  expect(f.desktop.realtimeRuns("session-other")).toEqual([])
+  const stopped = await f.desktop.realtimeStopRpc("session-C", started.runId)
+  expect(stopped.stopped).toEqual([started.runId])
+  expect(updates.at(-1)).toMatchObject({ runId: started.runId, phase: "finished", status: "stopped" })
+  expect(f.desktop.realtimeRuns("session-C")).toEqual([])
+  await f.desktop.dispose()
+})
+
+test("realtime_run defaults to the current conversation model when model is omitted", async () => {
+  const resolveModel = mock(async () => model)
+  const f = fixture({
+    decisions: [{ action: "done", summary: "使用当前对话模型" }],
+    hooks: { resolveModel },
+  })
+  const result = data(await f.call("realtime_run", {
+    target, goal: "测试默认模型", timeoutMs: 5000,
+  }))
+  expect(result).toMatchObject({ status: "done", summary: "使用当前对话模型" })
+  expect(resolveModel).toHaveBeenCalledTimes(1)
+  expect(resolveModel).toHaveBeenCalledWith(expect.objectContaining({ sessionID: "session-A" }))
+  await f.desktop.dispose()
+})
+
+test("explicit realtime model overrides the current conversation model", async () => {
+  const resolveModel = mock(async () => model)
+  const explicit = { providerID: "fake", modelID: "explicit" }
+  const f = fixture({
+    decisions: [{ action: "done", summary: "显式模型" }],
+    hooks: { resolveModel },
+  })
+  const result = data(await f.call("realtime_run", {
+    target, goal: "测试显式模型", model: explicit, timeoutMs: 5000,
+  }))
+  expect(result).toMatchObject({ status: "done" })
+  expect(resolveModel).not.toHaveBeenCalled()
   await f.desktop.dispose()
 })
 

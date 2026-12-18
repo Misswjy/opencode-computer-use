@@ -12,11 +12,13 @@ import { createRealtimeFrameSource } from "./frames"
 import { resolveModelAdapter } from "./model"
 import type {
   ModelAdapter,
+  RealtimeActResult,
   RealtimeAction,
   RealtimeActionResult,
   RealtimeActionLogEntry,
   RealtimeFrameSource,
   RealtimeFrameSourceFactory,
+  RealtimeHooks,
   RealtimeModelRef,
   RealtimeOptions,
   RealtimeRunHandle,
@@ -92,6 +94,7 @@ export type RealtimeRuntimeDependencies = {
   ) => Promise<RealtimeWindowSession>
   options?: RealtimeOptions
   store?: RealtimeRunStore
+  hooks?: RealtimeHooks
 }
 
 function nowIso() {
@@ -133,6 +136,12 @@ export class RealtimeRuntime {
   status(sessionID: string, runId?: string) {
     if (runId) return { run: this.store.get(sessionID, runId) }
     return { runs: this.store.list(sessionID) }
+  }
+
+  /** 当前活跃运行记录；省略 sessionID 时返回所有会话的活跃运行。 */
+  active(sessionID?: string) {
+    const entries = sessionID ? this.store.active(sessionID) : this.store.allActive()
+    return entries.map(entry => ({ ...entry.record }))
   }
 
   async stop(sessionID: string, runId?: string) {
@@ -184,6 +193,7 @@ export class RealtimeRuntime {
     const fps = input.fps ?? 5
     const maxConsecutiveFailures = this.options.maxConsecutiveFailures ?? 2
     const verificationTimeoutMs = this.options.verificationFrameTimeoutMs ?? 2000
+    const verificationSettleMs = this.options.verificationSettleMs ?? 120
     const firstFrameTimeoutMs = this.options.firstFrameTimeoutMs ?? 15_000
     const dedupeEnabled = this.options.frameDedupe !== false
     const frameDiffThreshold = this.options.frameDiffThreshold ?? 0.01
@@ -203,6 +213,7 @@ export class RealtimeRuntime {
     const controller = new AbortController()
     let stopKind: StopKind | undefined
     const actions: RealtimeActionLogEntry[] = []
+    const recentUnicodeInputs: Array<{ step: number; text: string }> = []
     let steps = 0
     let lastFrameSeq = 0
     let summary = ""
@@ -238,9 +249,23 @@ export class RealtimeRuntime {
     this.store.add(entry)
 
     const touch = () => { record.updatedAt = nowIso() }
+    const notifyUpdate = () => {
+      const hook = this.deps.hooks?.onRealtimeUpdate
+      if (!hook) return
+      try {
+        const pending = hook({ sessionID: call.sessionID, runId, record: { ...record } })
+        if (pending && typeof pending.then === "function")
+          pending.catch(error => console.error("[computer-use] 实时运行状态回调失败", error))
+      } catch (error) {
+        console.error("[computer-use] 实时运行状态回调失败", error)
+      }
+    }
     const setRecord = (patch: Partial<RealtimeStatusRecord>) => {
       Object.assign(record, patch)
       touch()
+      if (patch.steps !== undefined || patch.lastAction !== undefined || patch.phase !== undefined ||
+          patch.status !== undefined || patch.stopReason !== undefined || patch.error !== undefined ||
+          patch.modelConnected !== undefined) notifyUpdate()
     }
 
     const onCancel = () => requestStop("cancelled", "实时操作已取消。")
@@ -300,6 +325,7 @@ export class RealtimeRuntime {
         lastFrameSeq = currentFrame.seq
         setRecord({ lastFrameSeq })
         onReady()
+        notifyUpdate()
 
         let consecutiveFailures = 0
         for (;;) {
@@ -457,44 +483,80 @@ export class RealtimeRuntime {
           }
 
           const stepNumber = steps + 1
+          const unicodeText = action.action === "type" && action.method === "unicode" ? action.text : undefined
+          const unicode = unicodeText !== undefined
+          const macTarget = !input.target.appId.startsWith("win32:")
+          const wechatTarget = isWeChat(input.target.appId, macTarget)
+          let guard: RealtimeActResult | undefined
+          if (unicodeText !== undefined) {
+            const normalized = unicodeText.trim()
+            const prior = recentUnicodeInputs.find(item => item.text === normalized && stepNumber - item.step <= 4)
+            if (prior) guard = {
+              result: "refused", code: "duplicate_input",
+              reason: "相同文字刚输入过，请核对最新画面中的草稿或已发送气泡；不要重复输入、删除或重来。",
+            }
+          }
+          if (!guard && action.action === "key" && wechatTarget) {
+            const combo = action.combo.toLowerCase().replace(/\s+/g, "")
+            const destructive = combo === "delete" || combo === "backspace" || combo === "cmd+a" ||
+              combo === "ctrl+a" || combo === "cmd+delete"
+            if (destructive) {
+              const prior = actions.slice(-3).find(entry =>
+                entry.action === "key" && typeof entry.combo === "string" &&
+                entry.combo.toLowerCase().replace(/\s+/g, "") === combo &&
+                entry.result !== "refused" && entry.result !== "error")
+              if (prior) guard = {
+                result: "refused", code: "duplicate_edit_key",
+                reason: `按键 ${action.combo} 最近已执行过，请不要反复删除或清空；先观察最新画面再决定。`,
+              }
+            }
+          }
           let actResult: {
             result: RealtimeActionResult; code?: string; reason?: string; route?: string; next?: string; posted?: number
           }
-          try {
-            actResult = await session.act(
-              action,
-              observation.snapshotId,
-              { width: currentFrame.width, height: currentFrame.height },
-              controller.signal,
-            )
-          } catch (error) {
-            if (controller.signal.aborted || (error instanceof DesktopError &&
-                ["cancelled", "stream_unavailable", "target_changed", "window_not_visible", "sensitive_app"].includes(error.code)))
-              throw error
-            const details = parseErrorCode(error)
-            actResult = {
-              result: ["driver_error", "helper_failed", "model_error"].includes(details.code) ? "error" : "refused",
-              code: details.code,
-              reason: details.reason,
+          if (guard) {
+            actResult = guard
+          } else {
+            try {
+              actResult = await session.act(
+                action,
+                observation.snapshotId,
+                { width: currentFrame.width, height: currentFrame.height },
+                controller.signal,
+              )
+            } catch (error) {
+              if (controller.signal.aborted || (error instanceof DesktopError &&
+                  ["cancelled", "stream_unavailable", "target_changed", "window_not_visible", "sensitive_app"].includes(error.code)))
+                throw error
+              const details = parseErrorCode(error)
+              actResult = {
+                result: ["driver_error", "helper_failed", "model_error"].includes(details.code) ? "error" : "refused",
+                code: details.code,
+                reason: details.reason,
+              }
             }
           }
+          if (unicodeText !== undefined && !guard && actResult.result !== "refused" && actResult.result !== "error")
+            recentUnicodeInputs.push({ step: stepNumber, text: unicodeText.trim() })
           const log = actionLogEntry(action, stepNumber, actResult)
           actions.push(log)
           steps = stepNumber
           setRecord({ steps, lastAction: { ...log } })
-          const unicode = action.action === "type" && action.method === "unicode"
-          if (unicode && (actResult.code || actResult.result === "refused" || actResult.result === "error"))
+          if (!guard && unicode && (actResult.code || actResult.result === "refused" || actResult.result === "error"))
             throw new DesktopError(actResult.code ?? "helper_failed", actResult.reason ?? "微信逐字输入中断，请核对草稿。")
-          if (actResult.result === "refused" || actResult.result === "error") consecutiveFailures++
-          else consecutiveFailures = 0
+          if (actResult.result === "refused" || actResult.result === "error") {
+            if (!guard) consecutiveFailures++
+          } else consecutiveFailures = 0
 
           // A caret or a short draft can disappear in the 32×32 dedupe thumbnail.
           // Those paths wait for the next frame immediately; other actions let the next
           // iteration observe the latest live frame and wait only for visible change.
-          const checkDraft = unicode || (action.action === "click" && isWeChat(input.target.appId, false))
+          const returns = action.action === "key" && action.combo.toLowerCase() === "return"
+          const checkDraft = !guard && (unicode || (wechatTarget && (action.action === "click" || returns)))
           if (checkDraft) lastSentSignature = undefined
           let verifiedSeq = currentFrame.seq
           if (checkDraft) {
+            if (verificationSettleMs > 0) await waitDelay(verificationSettleMs, controller.signal)
             const after = frames.latest()?.seq ?? currentFrame.seq
             const next = await frames.waitForNext(after, verificationTimeoutMs, controller.signal)
             currentFrame = next
@@ -545,6 +607,7 @@ export class RealtimeRuntime {
       record.error = result.error
       record.finishedAt = nowIso()
       touch()
+      notifyUpdate()
       entry.finished = true
       entry.resolveDone(result)
       this.store.prune(call.sessionID)
@@ -568,6 +631,7 @@ export class RealtimeRuntime {
     if (result.error) record.error = result.error
     record.finishedAt = nowIso()
     touch()
+    notifyUpdate()
     entry.finished = true
     entry.resolveDone(result)
     this.store.prune(call.sessionID)

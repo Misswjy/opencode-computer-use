@@ -184,9 +184,19 @@ export type RealtimeRunFinishedNotice = {
   error?: { code: string; reason: string }
 }
 
+export type RealtimeRunUpdateNotice = {
+  sessionID: string
+  runId: string
+  record: RealtimeStatusRecord
+}
+
 export type RealtimeHooks = {
+  /** 后台实时运行状态变化（开始、步骤更新、结束）时回调，用于事件推送与 UI 展示。 */
+  onRealtimeUpdate?: (notice: RealtimeRunUpdateNotice) => void | Promise<void>
   /** 后台实时运行结束（成功、超时、停止或失败）时回调，用于唤醒原会话。 */
   onRealtimeFinished?: (notice: RealtimeRunFinishedNotice) => void | Promise<void>
+  /** 未显式指定 model 时解析当前对话使用的模型。 */
+  resolveModel?: (call: RealtimeStartCall) => RealtimeModelRef | undefined | Promise<RealtimeModelRef | undefined>
 }
 
 export type RealtimeRunStatus = "done" | "stopped" | "timeout" | "max_steps" | "failed"
@@ -252,6 +262,8 @@ export type RealtimeOptions = RealtimeProviderOptions & {
   decodeFps?: number
   /** 画面未变化时等待变化帧的最长毫秒数。默认 400。 */
   unchangedWaitMs?: number
+  /** 微信输入/点击后等待界面渲染再取核对帧的毫秒数。默认 120。 */
+  verificationSettleMs?: number
   /** 按画面变化与模型延迟动态调整送模/解码帧率。默认 true。 */
   dynamicFps?: boolean
   /** 动态降帧下限。默认 0.5 fps。 */

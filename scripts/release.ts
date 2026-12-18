@@ -40,6 +40,7 @@ const files = [
   "src/realtime/types.ts", "src/realtime/actions.ts", "src/realtime/config.ts", "src/realtime/dedupe.ts", "src/realtime/frames.ts",
   "src/realtime/model.ts", "src/realtime/loop.ts",
   "scripts/stream-client.ts", "scripts/stream-frames.ts",
+  "gui/plugin.toml", "gui/init.js",
   "skills/computer-use/SKILL.md",
   "skills/computer-use-realtime/SKILL.md",
 ]
