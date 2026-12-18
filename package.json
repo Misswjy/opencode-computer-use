@@ -1,7 +1,7 @@
 {
   "name": "opencode-computer-use",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Window-scoped computer use, no-audio WebRTC streaming and real-time agents for OpenCode on macOS and Windows.",
   "license": "MIT",
   "type": "module",

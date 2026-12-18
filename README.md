@@ -4,7 +4,7 @@
 
 **Windows 11 x64 和 macOS Apple Silicon** 共有 15 个相同的工具：窗口观察和后台操作共 8 个，另有独立主屏截图、3 个无音频 WebRTC 视频流工具和 3 个实时 Agent 工具。Windows 另有微信窗口还原和置前工具 `activate`。点击、插入、按键和滚动支持显式前台模式。
 
-**Windows 安装：** 从 [v0.5.0 发布页](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.5.0) 下载 `win32-x64.zip` 和对应的 `.sha256`，按 [Windows 安装指南](./docs/windows.md)校验并构建。视频流和实时 Agent 需要另外安装含 `libx264` 的 FFmpeg，普通窗口工具和截图可独立使用。
+**Windows 安装：** 从 [v0.5.1 发布页](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.5.1) 下载 `win32-x64.zip` 和对应的 `.sha256`，按 [Windows 安装指南](./docs/windows.md)校验并构建。视频流和实时 Agent 需要另外安装含 `libx264` 的 FFmpeg，普通窗口工具和截图可独立使用。
 
 ## 让 AI 帮你安装
 
@@ -12,7 +12,7 @@
 
 ```text
 请阅读 https://raw.githubusercontent.com/Misswjy/opencode-computer-use/main/docs/install-ai.md
-并按本机平台安装 opencode-computer-use v0.5.0，配置到当前用户的 OpenCode V2。
+并按本机平台安装 opencode-computer-use v0.5.1，配置到当前用户的 OpenCode V2。
 如果已在项目仓库中，直接读取本地 docs/install-ai.md。请保留现有配置和权限，安装后验证插件加载，告诉我还需要手动开启哪些系统权限。
 ```
 
@@ -25,9 +25,9 @@
 ```sh
 (
   set -e
-  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.5.0-npm"
+  dest="$HOME/.local/share/opencode-plugins/opencode-computer-use-0.5.1-npm"
   npm install --prefix "$dest" --no-save --include=optional --ignore-scripts --no-audit --no-fund \
-    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.5.0/opencode-computer-use-0.5.0-darwin-arm64.tar.gz
+    https://github.com/Misswjy/opencode-computer-use/releases/download/v0.5.1/opencode-computer-use-0.5.1-darwin-arm64.tar.gz
   cd "$dest/node_modules/opencode-computer-use"
   ./build.sh
   ./bin/cua-helper status

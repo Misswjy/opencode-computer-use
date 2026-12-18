@@ -4,10 +4,10 @@
 
 ## 1. 安装与构建
 
-从仓库安装时，直接在仓库根目录运行下方构建命令。使用源码包时，从 [GitHub Release v0.5.0](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.5.0) 下载 Windows ZIP 和同名 `.sha256`，放在同一目录。在 **64 位 PowerShell** 中校验后解压到新目录：
+从仓库安装时，直接在仓库根目录运行下方构建命令。使用源码包时，从 [GitHub Release v0.5.1](https://github.com/Misswjy/opencode-computer-use/releases/tag/v0.5.1) 下载 Windows ZIP 和同名 `.sha256`，放在同一目录。在 **64 位 PowerShell** 中校验后解压到新目录：
 
 ```powershell
-$name = "opencode-computer-use-0.5.0-win32-x64"
+$name = "opencode-computer-use-0.5.1-win32-x64"
 $expected = ((Get-Content "$name.zip.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash "$name.zip" -Algorithm SHA256).Hash -ne $expected) { throw "SHA-256 mismatch" }
 $dest = Join-Path $env:LOCALAPPDATA "opencode-plugins"
